@@ -1,0 +1,35 @@
+apiVersion: v2
+name: agentiam-sidecar-injector
+description: |
+  AgentIAM SPIRE Agent Sidecar Injector — MutatingAdmissionWebhook.
+
+  Automatically injects a SPIRE agent sidecar into annotated agent pods,
+  enabling workload attestation and SVID provisioning at runtime.
+
+  Sprint 4 Task 4.5: Build Helm chart for agent sidecar injector
+  via MutatingAdmissionWebhook.
+
+  Usage:
+    Annotate agent pods with:
+      agentiam.io/inject-sidecar: "true"
+
+    The webhook will inject:
+    - SPIRE Agent sidecar container
+    - SPIFFE Workload API Unix socket volume mount
+    - Required environment variables
+
+  Non-annotated pods are unaffected.
+
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+keywords:
+  - agentiam
+  - spire
+  - sidecar
+  - injection
+  - webhook
+  - attestation
+  - aims
+maintainers:
+  - name: AgentIAM Team

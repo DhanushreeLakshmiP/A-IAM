@@ -1,0 +1,96 @@
+# AgentIAM SPIRE Agent Sidecar Injector — Default Values
+# Sprint 4 Task 4.5
+
+replicaCount: 2
+
+image:
+  repository: agentiam/sidecar-injector
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+# SPIRE Agent sidecar configuration
+spireAgent:
+  image:
+    repository: ghcr.io/spiffe/spire-agent
+    tag: "1.9.6"
+    pullPolicy: IfNotPresent
+  # SPIRE Server address for the agent to connect to
+  serverAddress: "spire-server.spire-system.svc.cluster.local"
+  serverPort: 8081
+  # Trust domain (must match SPIRE Server configuration)
+  trustDomain: "agentiam.local"
+  # Socket path for the SPIFFE Workload API
+  socketPath: "/run/spire/sockets/agent.sock"
+  # Log level for injected SPIRE agent
+  logLevel: "INFO"
+  # Resource limits for the sidecar
+  resources:
+    requests:
+      cpu: "50m"
+      memory: "64Mi"
+    limits:
+      cpu: "200m"
+      memory: "128Mi"
+
+# Injection configuration
+injection:
+  # Annotation that triggers sidecar injection (checked by the webhook handler)
+  annotation: "agentiam.io/inject-sidecar"
+  # Label used by objectSelector to pre-filter pods for the webhook
+  label: "agentiam.io/inject-sidecar"
+  # Namespaces to watch (empty = all namespaces)
+  namespaces: []
+  # Namespaces to exclude (system namespaces are always excluded)
+  excludeNamespaces:
+    - kube-system
+    - kube-public
+    - spire-system
+
+# Webhook configuration
+webhook:
+  # Failure policy: Ignore = pods still created if webhook fails
+  failurePolicy: Ignore
+  # Timeout for webhook calls
+  timeoutSeconds: 10
+  # TLS certificate configuration
+  tls:
+    # Auto-generate self-signed cert (set to false if providing your own)
+    autoGenerate: true
+    # Secret name for TLS cert/key
+    secretName: agentiam-sidecar-injector-tls
+
+# Service account
+serviceAccount:
+  create: true
+  name: agentiam-sidecar-injector
+  annotations: {}
+
+# Pod configuration
+podAnnotations: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  fsGroup: 1000
+
+securityContext:
+  capabilities:
+    drop:
+      - ALL
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+
+service:
+  type: ClusterIP
+  port: 443
+
+resources:
+  requests:
+    cpu: "100m"
+    memory: "128Mi"
+  limits:
+    cpu: "500m"
+    memory: "256Mi"
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

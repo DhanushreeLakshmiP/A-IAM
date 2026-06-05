@@ -1,0 +1,89 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "agentiam-sidecar-injector.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentiam-sidecar-injector.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "agentiam-sidecar-injector.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "agentiam-sidecar-injector.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: injector
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          ports:
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+          env:
+            - name: SPIRE_AGENT_IMAGE
+              value: "{{ .Values.spireAgent.image.repository }}:{{ .Values.spireAgent.image.tag }}"
+            - name: SPIRE_SERVER_ADDRESS
+              value: "{{ .Values.spireAgent.serverAddress }}"
+            - name: SPIRE_SERVER_PORT
+              value: "{{ .Values.spireAgent.serverPort }}"
+            - name: SPIRE_TRUST_DOMAIN
+              value: "{{ .Values.spireAgent.trustDomain }}"
+            - name: SPIRE_SOCKET_PATH
+              value: "{{ .Values.spireAgent.socketPath }}"
+            - name: SPIRE_LOG_LEVEL
+              value: "{{ .Values.spireAgent.logLevel }}"
+            - name: INJECTION_ANNOTATION
+              value: "{{ .Values.injection.annotation }}"
+            - name: TLS_CERT_FILE
+              value: /tls/tls.crt
+            - name: TLS_KEY_FILE
+              value: /tls/tls.key
+          volumeMounts:
+            - name: tls-certs
+              mountPath: /tls
+              readOnly: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8443
+              scheme: HTTPS
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8443
+              scheme: HTTPS
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: tls-certs
+          secret:
+            secretName: {{ .Values.webhook.tls.secretName }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

@@ -1,0 +1,2753 @@
+// AgentIAM Prisma Schema
+// AIMS Layer 1 (Identifier) + Layer 2 (Credentials) + Layer 7 (Audit) Data Model
+//
+// WIMSE identifier format: spiffe://<trust-domain>/<org>/<team>/<agent-type>/<instance>
+// Per IETF draft-klrc-aiagent-auth-00: every agent MUST have exactly one WIMSE identifier
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// ─── AIMS Layer 1: Agent Identity ─────────────────────────────────────────────
+
+/// Core agent identity entity. Each agent is assigned exactly one WIMSE identifier
+/// (which MAY be a SPIFFE ID) per the IETF draft.
+model Agent {
+  id          String   @id @default(uuid()) @db.Uuid
+  /// Full SPIFFE ID: spiffe://<trust-domain>/<org>/<team>/<agent-type>/<instance>
+  spiffeId    String   @unique @map("spiffe_id")
+  name        String
+  description String   @default("")
+  agentType   AgentType @map("agent_type")
+  status      AgentStatus @default(PENDING_ATTESTATION)
+  autonomyLevel AutonomyLevel @default(HUMAN_APPROVED) @map("autonomy_level")
+  deploymentEnvironment DeploymentEnvironment @default(DEVELOPMENT) @map("deployment_environment")
+
+  // Hierarchical SPIFFE ID components (denormalized for query performance)
+  trustDomain  String @map("trust_domain")
+  organization String
+  team         String
+  instanceId   String @map("instance_id")
+
+  // CI/CD provisioning metadata
+  sourceRepository String? @map("source_repository")
+
+  // Attestation level (BASIC/STANDARD/HIGH) — set by multi-attestation engine
+  attestationLevel String? @map("attestation_level")
+
+  // Sprint 28: OAuth TxnTokens for Agents (draft-oauth-transaction-tokens-for-agents-06)
+  // OAuth client_id used by the agent for Client Credentials / JWT-bearer flows.
+  // Enables the TTS to identify the acting agent from the access token's client_id claim
+  // and perform an Agent Registry lookup without requiring the SPIFFE ID upfront.
+  clientId String? @map("client_id")
+  // Standardized assurance level vocabulary per the IETF draft (low/medium/high).
+  // Derived from attestationLevel but expressed in the interoperable vocabulary
+  // required for min_assurance_level monotonic attenuation across agent hops.
+  assuranceLevel String? @map("assurance_level")
+
+  // Lifecycle
+  version    Int       @default(1)
+  expiresAt  DateTime? @map("expires_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+  updatedAt  DateTime  @updatedAt @map("updated_at")
+  deletedAt  DateTime? @map("deleted_at")
+
+  // Sprint 21: Multi-tenant isolation — every agent belongs to exactly one tenant.
+  // NULL is permitted during migration; new agents MUST supply tenantId.
+  // The Prisma query middleware in PrismaService enforces tenantId scoping on all
+  // multi-row reads/writes when a tenant context is active.
+  tenantId  String?  @map("tenant_id") @db.Uuid
+  tenant    Tenant?  @relation(fields: [tenantId], references: [id])
+
+  // Relationships
+  humanSponsorId String  @map("human_sponsor_id") @db.Uuid
+  humanSponsor   HumanSponsor @relation(fields: [humanSponsorId], references: [id])
+  capabilityManifest CapabilityManifest?
+  credentials    AgentCredential[]
+  attestations   AttestationRecord[]
+  auditEvents    AuditEvent[]
+  // Sprint 17: Compliance relations
+  sodViolations          SodViolation[]
+  phiAccessRecords       PhiAccessRecord[]
+  hipaaBreachNotifications HipaaBreachNotification[]
+  dataSubjectConsents    DataSubjectConsent[]
+  euAiActClassification  EuAiActClassification?
+  privacyTokenRecords    PrivacyTokenRecord[]
+  // Sprint 18: Access Review & Orphan Detection
+  accessReviewItems      AccessReviewItem[]
+  orphanDetectionEvents  OrphanDetectionEvent[]
+  // Sprint 23: FAIR Risk Quantification
+  agentRiskScore         AgentRiskScore?
+  // Sprint 12.2 / AAuth: Mission Contracts
+  missions               Mission[]
+
+  @@index([status])
+  @@index([humanSponsorId])
+  @@index([trustDomain, organization, team])
+  @@index([agentType])
+  @@index([deletedAt])
+  @@index([tenantId])  // Sprint 21: tenant-scoped queries
+  @@index([clientId])  // Sprint 28: TTS Agent Registry lookup by OAuth client_id
+  @@map("agents")
+}
+
+/// Human sponsor linked to a corporate IdP. Per IETF draft: every agent
+/// SHALL be linked to a human sponsor for accountability.
+model HumanSponsor {
+  id          String  @id @default(uuid()) @db.Uuid
+  /// External identifier from the corporate IdP (e.g., Keycloak sub)
+  externalId  String  @unique @map("external_id")
+  email       String  @unique
+  displayName String  @map("display_name")
+  department  String  @default("")
+  /// Source IdP identifier (e.g., "keycloak", "entra", "okta")
+  idpSource   String  @map("idp_source")
+  isActive    Boolean @default(true) @map("is_active")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  agents Agent[]
+
+  @@index([idpSource])
+  @@map("human_sponsors")
+}
+
+/// Agent capability manifest defining what the agent is allowed to do.
+/// Used for least-privilege scoping and risk assessment.
+model CapabilityManifest {
+  id                 String   @id @default(uuid()) @db.Uuid
+  agentId            String   @unique @map("agent_id") @db.Uuid
+  agent              Agent    @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  /// List of capability URIs the agent can perform
+  capabilities       String[]
+  /// List of tool SPIFFE IDs the agent may invoke
+  allowedTools       String[] @map("allowed_tools")
+  /// List of resource URIs the agent may access
+  allowedResources   String[] @map("allowed_resources")
+  /// Maximum delegation chain depth (default 3, max 5)
+  maxDelegationDepth Int      @default(3) @map("max_delegation_depth")
+  /// Risk tier determines attestation requirements and CIBA escalation thresholds
+  riskTier           RiskTier @default(MEDIUM) @map("risk_tier")
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  @@map("capability_manifests")
+}
+
+// ─── AIMS Layer 2: Credentials ────────────────────────────────────────────────
+
+/// Tracks active credentials per agent. Per IETF draft: credentials MUST be
+/// short-lived, SHOULD use asymmetric crypto. Static API keys are an anti-pattern.
+model AgentCredential {
+  id             String           @id @default(uuid()) @db.Uuid
+  agentId        String           @map("agent_id") @db.Uuid
+  agent          Agent            @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  credentialType CredentialType   @map("credential_type")
+  status         CredentialStatus @default(ACTIVE)
+  /// SHA-256 fingerprint of the credential (never store the credential itself)
+  fingerprint    String
+  issuedAt       DateTime         @default(now()) @map("issued_at")
+  expiresAt      DateTime         @map("expires_at")
+  revokedAt      DateTime?        @map("revoked_at")
+  metadata       Json             @default("{}")
+  createdAt      DateTime         @default(now()) @map("created_at")
+  // Sprint 21: tenant isolation — mirrors Agent.tenantId for direct scoping
+  tenantId       String?          @map("tenant_id") @db.Uuid
+
+  @@index([agentId, status])
+  @@index([expiresAt])
+  @@index([tenantId])  // Sprint 21: tenant-scoped queries
+  @@map("agent_credentials")
+}
+
+// ─── AIMS Layer 3: Attestation ────────────────────────────────────────────────
+
+/// Records attestation events for agents. Multi-attestation supported for high-risk.
+model AttestationRecord {
+  id                String            @id @default(uuid()) @db.Uuid
+  agentId           String            @map("agent_id") @db.Uuid
+  agent             Agent             @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  attestationType   AttestationType   @map("attestation_type")
+  status            AttestationStatus @default(PENDING)
+  /// Attestation evidence (selectors, hashes, etc.) — stored as JSON
+  evidence          Json              @default("{}")
+  attestedAt        DateTime?         @map("attested_at")
+  expiresAt         DateTime?         @map("expires_at")
+  createdAt         DateTime          @default(now()) @map("created_at")
+
+  @@index([agentId, attestationType])
+  @@map("attestation_records")
+}
+
+// ─── AIMS Layer 3: Approved Image Digests ────────────────────────────────────
+
+/// Approved container image digests for binary hash attestation (Task 4.2).
+/// Persisted to database for durability across restarts and multi-instance deployments.
+model ApprovedImageDigest {
+  id        String   @id @default(uuid()) @db.Uuid
+  /// Container image digest (sha256:<64-hex-chars>)
+  digest    String   @unique
+  /// Description or tag for the approved image
+  label     String   @default("")
+  /// Who approved this digest
+  approvedBy String  @default("system") @map("approved_by")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("approved_image_digests")
+}
+
+// ─── AIMS Layer 6: Delegation Chains (Sprint 9) ──────────────────────────────
+
+/// Tracks OBO delegation chains for agent-to-agent and agent-to-tool delegation.
+/// Each record represents a single hop in a delegation chain.
+/// Per FR-8: enforce configurable delegation depth limits and scope attenuation.
+model DelegationChain {
+  id              String   @id @default(uuid()) @db.Uuid
+  /// Unique chain identifier (shared across all hops in the same chain)
+  chainId         String   @map("chain_id")
+  /// Hop number in the chain (0 = root delegator)
+  depth           Int      @default(0)
+  /// SPIFFE ID of the delegating agent (or user subject for root delegation)
+  delegatorId     String   @map("delegator_id")
+  /// SPIFFE ID of the agent receiving delegation
+  delegateeId     String   @map("delegatee_id")
+  /// Scopes granted at this hop (must be subset of parent scopes)
+  scopes          String[]
+  /// Parent scopes (scopes available at previous hop)
+  parentScopes    String[] @map("parent_scopes")
+  /// Correlation ID for audit trail linkage
+  correlationId   String   @map("correlation_id")
+  /// Token fingerprint (SHA-256) of the OBO token issued at this hop
+  tokenFingerprint String? @map("token_fingerprint")
+  /// Whether this delegation is still active
+  isActive        Boolean  @default(true) @map("is_active")
+  /// Maximum depth allowed for this chain (from root agent's capability manifest)
+  maxDepth        Int      @default(3) @map("max_depth")
+  /// Timestamp of delegation
+  createdAt       DateTime @default(now()) @map("created_at")
+  /// Expiry of the delegation (matches token expiry)
+  expiresAt       DateTime @map("expires_at")
+  // Sprint 21: tenant isolation — delegation chains must be scoped to a tenant
+  tenantId        String?  @map("tenant_id") @db.Uuid
+
+  @@index([chainId])
+  @@index([delegatorId])
+  @@index([delegateeId])
+  @@index([correlationId])
+  @@index([isActive, expiresAt])
+  @@index([tenantId])  // Sprint 21: tenant-scoped queries
+  @@map("delegation_chains")
+}
+
+/// Tracks JIT (Just-in-Time) credential issuance via Vault integration.
+/// Per Task 9.5: dynamic secret issuance bounded to delegation scope and TTL.
+model JitCredential {
+  id             String    @id @default(uuid()) @db.Uuid
+  /// Agent requesting the JIT credential
+  agentId        String    @map("agent_id") @db.Uuid
+  /// Target resource the credential grants access to
+  resource       String
+  /// Vault secret engine path (e.g., "database/creds/readonly")
+  vaultPath      String    @map("vault_path")
+  /// Vault lease ID for revocation
+  leaseId        String    @map("lease_id")
+  /// TTL in seconds
+  ttlSeconds     Int       @map("ttl_seconds")
+  /// Business justification for the access request
+  justification  String    @default("")
+  /// Status of the JIT credential
+  status         JitCredentialStatus @default(ACTIVE)
+  /// Delegation chain ID that authorized this JIT issuance
+  chainId        String?   @map("chain_id")
+  /// Correlation ID for audit trail
+  correlationId  String    @map("correlation_id")
+  /// Issued timestamp
+  issuedAt       DateTime  @default(now()) @map("issued_at")
+  /// Expiry timestamp
+  expiresAt      DateTime  @map("expires_at")
+  /// Revocation timestamp
+  revokedAt      DateTime? @map("revoked_at")
+
+  @@index([agentId])
+  @@index([status, expiresAt])
+  @@index([leaseId])
+  @@index([chainId])
+  @@map("jit_credentials")
+}
+
+// ─── AIMS Layer 7: Audit Trail ────────────────────────────────────────────────
+
+/// Tamper-evident audit log with IETF-mandated fields per FR-12.
+/// Each entry is hash-chained for immutability verification.
+model AuditEvent {
+  id                    String                @id @default(uuid()) @db.Uuid
+  /// Authenticated agent identifier (IETF-mandated)
+  agentId               String                @map("agent_id") @db.Uuid
+  agent                 Agent                 @relation(fields: [agentId], references: [id])
+  /// Delegated subject (user/system) when present (IETF-mandated)
+  delegatedSubject      String?               @map("delegated_subject")
+  /// Resource/tool being accessed (IETF-mandated)
+  resource              String
+  /// Action requested (IETF-mandated)
+  action                AuditAction
+  /// Authorization decision (IETF-mandated)
+  authorizationDecision AuthorizationDecision? @map("authorization_decision")
+  /// Timestamp (IETF-mandated)
+  timestamp             DateTime              @default(now())
+  /// Transaction/request correlation identifier (IETF-mandated)
+  correlationId         String                @map("correlation_id")
+  /// Attestation or risk state influencing the decision (IETF-mandated)
+  attestationState      String?               @map("attestation_state")
+  /// Risk state (IETF-mandated)
+  riskState             String?               @map("risk_state")
+  /// Remediation or revocation events with their cause (IETF-mandated)
+  remediationEvent      String?               @map("remediation_event")
+  /// Additional metadata
+  metadata              Json                  @default("{}")
+  /// Hash of previous audit event for tamper evidence (chaining)
+  previousHash          String                @default("GENESIS") @map("previous_hash")
+  /// SHA-256 hash of this event's content for integrity verification
+  hash                  String
+
+  @@index([agentId])
+  @@index([timestamp])
+  @@index([correlationId])
+  @@index([action])
+  @@map("audit_events")
+}
+
+// ─── Enums ────────────────────────────────────────────────────────────────────
+
+enum AgentStatus {
+  PENDING_ATTESTATION
+  ACTIVE
+  SUSPENDED
+  DEPROVISIONED
+  QUARANTINED
+}
+
+enum AgentType {
+  AUTONOMOUS
+  DELEGATED
+  SUPERVISED
+  GUARDIAN
+}
+
+enum AutonomyLevel {
+  OBSERVATION_ONLY
+  HUMAN_APPROVED
+  SEMI_AUTONOMOUS
+  FULLY_AUTONOMOUS
+}
+
+enum DeploymentEnvironment {
+  DEVELOPMENT
+  STAGING
+  PRODUCTION
+}
+
+enum RiskTier {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum CredentialType {
+  X509_SVID
+  JWT_SVID
+  WIT
+  OAUTH_CLIENT_CREDENTIAL
+}
+
+enum CredentialStatus {
+  ACTIVE
+  EXPIRED
+  REVOKED
+  ROTATION_PENDING
+}
+
+enum AttestationType {
+  KUBERNETES
+  BINARY_HASH
+  TEE
+  PLATFORM
+}
+
+enum AttestationStatus {
+  PENDING
+  VERIFIED
+  FAILED
+  EXPIRED
+}
+
+enum AuditAction {
+  AGENT_REGISTERED
+  AGENT_UPDATED
+  AGENT_DEPROVISIONED
+  AGENT_SUSPENDED
+  AGENT_REACTIVATED
+  CREDENTIAL_ISSUED
+  CREDENTIAL_ROTATED
+  CREDENTIAL_REVOKED
+  AUTH_SUCCESS
+  AUTH_FAILURE
+  AUTHORIZATION_GRANTED
+  AUTHORIZATION_DENIED
+  ATTESTATION_VERIFIED
+  ATTESTATION_FAILED
+  SPONSOR_ASSIGNED
+  SPONSOR_CHANGED
+  POLICY_EVALUATED
+  // Sprint 7: Three-Scenario OAuth 2.0 Authorization
+  USER_DELEGATED_AUTH_INITIATED
+  USER_DELEGATED_AUTH_COMPLETED
+  AGENT_AUTONOMOUS_AUTH_COMPLETED
+  AGENT_RESOURCE_VALIDATION
+  TOKEN_INTROSPECTED
+  TOKEN_CLAIMS_ENRICHED
+  // Sprint 9: Delegation Chains & On-Behalf-Of
+  OBO_TOKEN_ISSUED
+  OBO_TOKEN_EXCHANGE_FAILED
+  DELEGATION_CHAIN_CREATED
+  DELEGATION_CHAIN_REJECTED
+  DELEGATION_DEPTH_EXCEEDED
+  DELEGATION_SCOPE_VIOLATION
+  JIT_CREDENTIAL_ISSUED
+  JIT_CREDENTIAL_REVOKED
+  JIT_CREDENTIAL_EXPIRED
+  // Sprint 10: CIBA Human-in-the-Loop & Cross-Domain Chaining
+  CIBA_AUTH_INITIATED
+  CIBA_AUTH_APPROVED
+  CIBA_AUTH_DENIED
+  CIBA_AUTH_TIMEOUT
+  CIBA_ESCALATION_EVALUATED
+  CROSS_DOMAIN_TOKEN_EXCHANGE
+  CROSS_DOMAIN_TOKEN_EXCHANGE_FAILED
+  IDENTITY_ASSERTION_GRANT
+  IDENTITY_ASSERTION_GRANT_FAILED
+  CROSS_DOMAIN_AUDIT_LINKED
+  // Sprint 12: ReBAC, Policy Engine & Phase 2 Gate
+  REBAC_CHECK_ALLOWED
+  REBAC_CHECK_DENIED
+  REBAC_RELATIONSHIP_CREATED
+  REBAC_RELATIONSHIP_DELETED
+  PURPOSE_BOUND_CHECK
+  PURPOSE_BOUND_VIOLATION
+  AUTONOMY_TIER_EVALUATED
+  AUTONOMY_TIER_CIBA_ESCALATION
+  CEDAR_POLICY_EVALUATED
+  AUTHZEN_EVALUATION
+  POLICY_VERSION_CREATED
+  POLICY_VERSION_ROLLBACK
+  // Sprint 13: OpenID SSF — Shared Signals Framework
+  SSF_EVENT_RECEIVED
+  SSF_EVENT_DISTRIBUTED
+  SSF_EVENT_DISTRIBUTION_FAILED
+  SSF_CAEP_SESSION_REVOKED
+  SSF_CAEP_TOKEN_REVOKED
+  SSF_CAEP_CREDENTIAL_CHANGE
+  SSF_CAEP_RISK_LEVEL_CHANGE
+  SSF_RISC_ACCOUNT_DISABLED
+  SSF_RISC_CREDENTIAL_COMPROMISE
+  SSF_RISC_SUSPICIOUS_ACTIVITY
+  SSF_REMEDIATION_STARTED
+  SSF_REMEDIATION_COMPLETED
+  SSF_REMEDIATION_FAILED
+  SSF_SUBSCRIBER_REGISTERED
+  SSF_SUBSCRIBER_PAUSED
+  SSF_SUBSCRIBER_RESUMED
+  // Sprint 14: Behavioral Anomaly Detection
+  ANOMALY_BASELINE_CREATED
+  ANOMALY_BASELINE_ACTIVATED
+  ANOMALY_BASELINE_UPDATED
+  ANOMALY_SCORE_COMPUTED
+  ANOMALY_ALERT_TRIGGERED
+  ANOMALY_SUSPEND_TRIGGERED
+  ANOMALY_BLOCK_TRIGGERED
+  ANOMALY_THREAT_DETECTED
+  ANOMALY_CIBA_ESCALATION_TRIGGERED
+  ANOMALY_CIBA_ESCALATION_APPROVED
+  ANOMALY_CIBA_ESCALATION_DENIED
+  ANOMALY_CIBA_ESCALATION_TIMEOUT
+  ANOMALY_AGENT_RESUMED
+  // Sprint 16: SIEM Integration & Guardian Agent API
+  SIEM_EVENTS_FORWARDED
+  SIEM_FORWARD_FAILED
+  SIEM_CONNECTIVITY_TESTED
+  GUARDIAN_AGENT_REGISTERED
+  GUARDIAN_AGENT_UPDATED
+  GUARDIAN_AGENT_DEREGISTERED
+  GUARDIAN_AUTHZ_QUERIED
+  GUARDIAN_ANOMALY_STREAM_CONNECTED
+  GUARDIAN_ANOMALY_STREAM_DISCONNECTED
+  EMERGENCY_REVOCATION_INITIATED
+  EMERGENCY_REVOCATION_COMPLETED
+  EMERGENCY_REVOCATION_FAILED
+  FORENSIC_CHAIN_RECONSTRUCTED
+  FORENSIC_CHAIN_EXPORTED
+  // Sprint 15: Shadow Agent Discovery
+  SHADOW_AGENT_DISCOVERED
+  SHADOW_AGENT_QUARANTINED
+  SHADOW_AGENT_REGISTERED
+  SHADOW_AGENT_BLOCKED
+  SHADOW_AGENT_DISMISSED
+  SHADOW_AGENT_NOTIFICATION_SENT
+  DISCOVERY_RUN_STARTED
+  DISCOVERY_RUN_COMPLETED
+  DISCOVERY_RUN_FAILED
+  SCHEDULED_SCAN_CREATED
+  SCHEDULED_SCAN_TRIGGERED
+  CMDB_SYNC_COMPLETED
+  // Sprint 19: A2A Protocol Support
+  A2A_AGENT_CARD_VALIDATED
+  A2A_AGENT_CARD_SIGNED_VERIFIED
+  A2A_AGENT_CARD_REJECTED
+  A2A_TASK_SUBMITTED
+  A2A_TASK_TOKEN_ISSUED
+  A2A_TASK_TOKEN_VALIDATED
+  A2A_TASK_TOKEN_REVOKED
+  A2A_TASK_STATUS_UPDATED
+  A2A_TASK_COMPLETED
+  A2A_TASK_FAILED
+  A2A_TASK_CANCELLED
+  A2A_DELEGATION_HOP_CREATED
+  A2A_DELEGATION_CHAIN_TRACED
+  A2A_GATEWAY_REQUEST_PROCESSED
+  A2A_GATEWAY_REQUEST_DENIED
+  A2A_INTEGRATION_TEST_COMPLETED
+  // Sprint 20: Cross-Organizational Federation
+  FEDERATION_ESTABLISHED
+  FEDERATION_UPDATED
+  FEDERATION_SUSPENDED
+  FEDERATION_REVOKED
+  TRUST_BUNDLE_FETCHED
+  TRUST_BUNDLE_REFRESHED
+  TRUST_BUNDLE_FETCH_FAILED
+  CROSS_DOMAIN_SPIFFE_VERIFIED
+  CROSS_DOMAIN_SPIFFE_VERIFICATION_FAILED
+  FEDERATED_TOKEN_EXCHANGE
+  FEDERATED_TOKEN_EXCHANGE_FAILED
+  FEDERATED_POLICY_EVALUATED
+  FEDERATED_POLICY_DENIED
+  CROSS_DOMAIN_AUDIT_ENTRY_CREATED
+  CROSS_DOMAIN_AUDIT_CHAIN_VERIFIED
+  HTTP_MESSAGE_SIGNATURE_CREATED
+  HTTP_MESSAGE_SIGNATURE_VERIFIED
+  HTTP_MESSAGE_SIGNATURE_VERIFICATION_FAILED
+  FEDERATION_INTEGRATION_TEST_COMPLETED
+}
+
+enum AuthorizationDecision {
+  ALLOW
+  DENY
+  ESCALATE
+}
+
+enum JitCredentialStatus {
+  ACTIVE
+  EXPIRED
+  REVOKED
+}
+
+// ─── Sprint 10: CIBA Requests ───────────────────────────────────────────────
+
+/// Tracks CIBA authentication requests for human-in-the-loop approval.
+/// Per FR-9: out-of-band human approval for high-risk agent actions.
+model CibaRequest {
+  id              String   @id @default(uuid()) @db.Uuid
+  /// Keycloak CIBA auth_req_id
+  authReqId       String   @unique @map("auth_req_id")
+  /// Agent requesting approval
+  agentId         String   @map("agent_id") @db.Uuid
+  /// Agent SPIFFE ID
+  agentSpiffeId   String   @map("agent_spiffe_id")
+  /// Human sponsor login hint
+  loginHint       String   @map("login_hint")
+  /// Human-readable binding message
+  bindingMessage  String   @map("binding_message")
+  /// Requested scopes
+  requestedScopes String[] @map("requested_scopes")
+  /// Target resource
+  resource        String
+  /// Action requiring approval
+  action          String
+  /// Current status
+  status          CibaRequestStatus @default(PENDING)
+  /// Correlation ID for audit trail
+  correlationId   String   @map("correlation_id")
+  /// Poll interval in seconds
+  pollInterval    Int      @default(5) @map("poll_interval")
+  /// Retry count
+  retryCount      Int      @default(0) @map("retry_count")
+  /// Created timestamp
+  createdAt       DateTime @default(now()) @map("created_at")
+  /// Expiry timestamp
+  expiresAt       DateTime @map("expires_at")
+  /// Resolved timestamp (approved/denied/expired)
+  resolvedAt      DateTime? @map("resolved_at")
+
+  @@index([agentId])
+  @@index([status, expiresAt])
+  @@index([correlationId])
+  @@map("ciba_requests")
+}
+
+// ─── Sprint 12: ReBAC Relationship Tuples ────────────────────────────────────
+
+/// Relationship tuple for ReBAC evaluation (Task 12.1).
+/// Inspired by Google Zanzibar: (subject, relation, object) tuples.
+model RelationshipTuple {
+  id          String   @id @default(uuid()) @db.Uuid
+  /// Subject (e.g., agent SPIFFE ID or group name)
+  subject     String
+  /// Subject type
+  subjectType String   @map("subject_type")
+  /// Relationship type (e.g., reader, writer, owner, member)
+  relation    String
+  /// Object being accessed (e.g., resource URI)
+  object      String
+  /// Object type (e.g., document, database, tool, project)
+  objectType  String   @map("object_type")
+  /// Optional condition as JSON
+  condition   Json?
+  /// Created timestamp
+  createdAt   DateTime @default(now()) @map("created_at")
+  /// Updated timestamp
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@unique([subject, relation, object])
+  @@index([subject, subjectType])
+  @@index([object, objectType])
+  @@index([relation])
+  @@map("relationship_tuples")
+}
+
+/// Data classification labels applied to resources (Task 12.1).
+model ResourceClassification {
+  id          String   @id @default(uuid()) @db.Uuid
+  /// Resource identifier
+  resourceId  String   @unique @map("resource_id")
+  /// Classification labels as JSON (key-value pairs)
+  labels      Json     @default("{}")
+  /// Sensitivity level
+  sensitivity String   @default("INTERNAL")
+  /// Data categories (e.g., "financial", "pii", "health")
+  categories  String[]
+  /// Created timestamp
+  createdAt   DateTime @default(now()) @map("created_at")
+  /// Updated timestamp
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@index([sensitivity])
+  @@map("resource_classifications")
+}
+
+// ─── Sprint 12: Policy Versioning ────────────────────────────────────────────
+
+/// Versioned policy definition (Task 12.6).
+/// Per AIMS Layer 8: policies SHALL be versioned, reviewable.
+model PolicyVersionRecord {
+  id            String   @id @default(uuid()) @db.Uuid
+  /// Policy identifier (stable across versions)
+  policyId      String   @map("policy_id")
+  /// Version number (monotonically increasing)
+  version       Int
+  /// Policy language (ABAC, OPA_REGO, CEDAR)
+  language      String
+  /// Policy name
+  name          String
+  /// Policy description
+  description   String   @default("")
+  /// Policy content (JSON for ABAC, Rego text, Cedar text)
+  content       String
+  /// SHA-256 hash of policy content
+  contentHash   String   @map("content_hash")
+  /// Author of this version
+  author        String
+  /// Commit message
+  commitMessage String   @default("") @map("commit_message")
+  /// Whether this is the active version
+  isActive      Boolean  @default(true) @map("is_active")
+  /// Created timestamp
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  @@unique([policyId, version])
+  @@index([policyId, isActive])
+  @@index([language])
+  @@map("policy_versions")
+}
+
+enum CibaRequestStatus {
+  PENDING
+  APPROVED
+  DENIED
+  EXPIRED
+  CANCELLED
+}
+
+// ─── Sprint 10: Cross-Domain Token Exchanges ─────────────────────────────────
+
+/// Tracks cross-domain token exchange operations for audit and correlation.
+/// Per FR-8: OAuth Identity and Authorization Chaining Across Domains.
+model CrossDomainExchange {
+  id                     String   @id @default(uuid()) @db.Uuid
+  /// Agent performing the cross-domain exchange
+  agentSpiffeId          String   @map("agent_spiffe_id")
+  /// Source authorization server domain
+  sourceDomain           String   @map("source_domain")
+  /// Target authorization server domain
+  targetDomain           String   @map("target_domain")
+  /// Granted scopes in the target domain
+  grantedScopes          String[] @map("granted_scopes")
+  /// Cross-domain correlation ID (shared across both domains)
+  correlationId          String   @map("correlation_id")
+  /// Source token fingerprint (SHA-256)
+  sourceTokenFingerprint String?  @map("source_token_fingerprint")
+  /// Target token fingerprint (SHA-256)
+  targetTokenFingerprint String?  @map("target_token_fingerprint")
+  /// Exchange type (TOKEN_EXCHANGE or IDENTITY_ASSERTION)
+  exchangeType           String   @map("exchange_type")
+  /// Whether the exchange is still active
+  isActive               Boolean  @default(true) @map("is_active")
+  /// Created timestamp
+  createdAt              DateTime @default(now()) @map("created_at")
+  /// Expiry timestamp
+  expiresAt              DateTime @map("expires_at")
+
+  @@index([agentSpiffeId])
+  @@index([correlationId])
+  @@index([sourceDomain, targetDomain])
+  @@index([isActive, expiresAt])
+  @@map("cross_domain_exchanges")
+}
+
+// ─── Sprint 13: OpenID SSF — Shared Signals Framework ────────────────────────
+
+/// SSF Event record. Stores all CAEP and RISC signals received/generated.
+/// Per FR-11: platform SHALL implement SSF with CAEP + RISC profiles.
+model SsfEvent {
+  id            String         @id @default(uuid()) @db.Uuid
+  /// Signal type (CAEP or RISC)
+  signalType    String         @map("signal_type")
+  /// Event severity
+  severity      SsfSeverity
+  /// Subject of the event (agent SPIFFE ID)
+  subjectId     String         @map("subject_id")
+  /// Subject type (agent, credential, session, token)
+  subjectType   String         @map("subject_type")
+  /// Issuer of the event
+  issuer        String
+  /// Event-specific payload
+  payload       Json           @default("{}")
+  /// Correlation ID for audit trail linkage
+  correlationId String         @map("correlation_id")
+  /// Processing status
+  status        SsfEventStatus @default(PENDING)
+  /// Trust domain where event originated
+  sourceDomain  String?        @map("source_domain")
+  /// Number of subscribers notified
+  subscribersNotified Int      @default(0) @map("subscribers_notified")
+  /// Distribution latency in ms
+  distributionLatencyMs Int?   @map("distribution_latency_ms")
+  /// Issued timestamp
+  issuedAt      DateTime       @default(now()) @map("issued_at")
+  /// Processing completed timestamp
+  processedAt   DateTime?      @map("processed_at")
+
+  @@index([signalType])
+  @@index([severity])
+  @@index([subjectId])
+  @@index([status])
+  @@index([correlationId])
+  @@index([issuedAt])
+  @@map("ssf_events")
+}
+
+/// SSF Subscriber registration. Tracks platform components subscribing to signals.
+/// Per FR-11: all system participants SHALL be able to subscribe to change notifications.
+model SsfSubscriber {
+  id                 String              @id @default(uuid()) @db.Uuid
+  /// Subscriber name (e.g., 'gateway', 'policy-engine', 'credential-manager')
+  name               String              @unique
+  /// Signal types the subscriber wants to receive (JSON array)
+  signalTypes        String[]            @map("signal_types")
+  /// Webhook URL for push delivery
+  callbackUrl        String?             @map("callback_url")
+  /// Delivery method (PUSH or POLL)
+  deliveryMethod     String              @default("PUSH") @map("delivery_method")
+  /// Subscriber status
+  status             SsfSubscriberStatus @default(ACTIVE)
+  /// Number of consecutive delivery failures
+  failureCount       Int                 @default(0) @map("failure_count")
+  /// Maximum allowed failures before pausing
+  maxFailures        Int                 @default(5) @map("max_failures")
+  /// Last successful delivery timestamp
+  lastDeliveryAt     DateTime?           @map("last_delivery_at")
+  /// Last health check timestamp
+  lastHealthCheckAt  DateTime?           @map("last_health_check_at")
+  /// Registration timestamp
+  registeredAt       DateTime            @default(now()) @map("registered_at")
+  /// Updated timestamp
+  updatedAt          DateTime            @updatedAt @map("updated_at")
+
+  @@index([status])
+  @@map("ssf_subscribers")
+}
+
+/// SSF Remediation record. Tracks remediation actions executed in response to signals.
+/// Per FR-11: recipients SHALL remediate by attenuating access.
+model SsfRemediation {
+  id              String   @id @default(uuid()) @db.Uuid
+  /// SSF event that triggered this remediation
+  eventId         String   @map("event_id") @db.Uuid
+  /// Agent subject of remediation
+  subjectId       String   @map("subject_id")
+  /// Signal type that triggered remediation
+  signalType      String   @map("signal_type")
+  /// Remediation actions executed (JSON array)
+  actionsExecuted Json     @default("[]") @map("actions_executed")
+  /// Whether remediation was successful overall
+  success         Boolean  @default(false)
+  /// Total latency in milliseconds
+  latencyMs       Int      @default(0) @map("latency_ms")
+  /// Correlation ID for audit trail
+  correlationId   String   @map("correlation_id")
+  /// Started timestamp
+  startedAt       DateTime @default(now()) @map("started_at")
+  /// Completed timestamp
+  completedAt     DateTime? @map("completed_at")
+
+  @@index([eventId])
+  @@index([subjectId])
+  @@index([signalType])
+  @@index([correlationId])
+  @@map("ssf_remediations")
+}
+
+enum SsfSeverity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum SsfEventStatus {
+  PENDING
+  PROCESSING
+  DISTRIBUTED
+  FAILED
+}
+
+enum SsfSubscriberStatus {
+  ACTIVE
+  PAUSED
+  ERROR
+  DISCONNECTED
+}
+
+// ─── Sprint 14: Behavioral Anomaly Detection ─────────────────────────────────
+
+/// Behavioral baseline model for an agent. Stores learned normal patterns.
+/// Per FR-13: "ML-based behavioral analytics to detect agents deviating from established patterns."
+model BehavioralBaseline {
+  id                   String          @id @default(uuid()) @db.Uuid
+  /// Agent SPIFFE ID
+  agentSpiffeId        String          @unique @map("agent_spiffe_id")
+  /// Agent database UUID
+  agentId              String          @map("agent_id") @db.Uuid
+  /// Baseline model version (incremented on each retraining)
+  version              Int             @default(1)
+  /// Current status
+  status               BaselineStatus  @default(LEARNING)
+  /// Number of activity samples in the model
+  sampleCount          Int             @default(0) @map("sample_count")
+  /// Statistical model data (JSON serialized BaselineModel)
+  model                Json            @default("{}")
+  /// Learning period start
+  learningStartedAt    DateTime        @default(now()) @map("learning_started_at")
+  /// Learning period end (null if still learning)
+  learningCompletedAt  DateTime?       @map("learning_completed_at")
+  /// Created timestamp
+  createdAt            DateTime        @default(now()) @map("created_at")
+  /// Updated timestamp
+  updatedAt            DateTime        @updatedAt @map("updated_at")
+
+  anomalyScores AnomalyScoreRecord[]
+
+  @@index([agentId])
+  @@index([status])
+  @@map("behavioral_baselines")
+}
+
+/// Agent activity log entry ingested by the baseline engine.
+/// Each activity is scored against the baseline for anomaly detection.
+model AgentActivity {
+  id                String   @id @default(uuid()) @db.Uuid
+  /// Agent SPIFFE ID
+  agentSpiffeId     String   @map("agent_spiffe_id")
+  /// Agent database UUID
+  agentId           String   @map("agent_id") @db.Uuid
+  /// Activity type (resource_access, api_call, tool_invocation, etc.)
+  activityType      String   @map("activity_type")
+  /// Resource accessed
+  resource          String
+  /// Action performed
+  action            String
+  /// Hour of day (0-23)
+  hourOfDay         Int      @map("hour_of_day")
+  /// Day of week (0-6, 0=Sunday)
+  dayOfWeek         Int      @map("day_of_week")
+  /// Data volume in bytes (if applicable)
+  dataVolumeBytes   Int?     @map("data_volume_bytes")
+  /// External endpoint (if applicable)
+  externalEndpoint  String?  @map("external_endpoint")
+  /// Correlation ID for audit linkage
+  correlationId     String   @map("correlation_id")
+  /// Additional metadata
+  metadata          Json     @default("{}")
+  /// Activity timestamp
+  timestamp         DateTime @default(now())
+
+  @@index([agentSpiffeId])
+  @@index([agentId])
+  @@index([activityType])
+  @@index([timestamp])
+  @@index([agentSpiffeId, timestamp])
+  @@map("agent_activities")
+}
+
+/// Anomaly score record from drift detection.
+/// Tracks real-time anomaly scores, response levels, and threat patterns.
+model AnomalyScoreRecord {
+  id                      String   @id @default(uuid()) @db.Uuid
+  /// Agent SPIFFE ID
+  agentSpiffeId           String   @map("agent_spiffe_id")
+  /// Agent database UUID
+  agentId                 String   @map("agent_id") @db.Uuid
+  /// Overall anomaly score (0.0 - 1.0)
+  overallScore            Float    @map("overall_score")
+  /// Individual dimension scores (JSON)
+  dimensionScores         Json     @map("dimension_scores") @default("{}")
+  /// Triggered response level (ALERT, SUSPEND, BLOCK, or null)
+  responseLevel           String?  @map("response_level")
+  /// Detected threat patterns (JSON array)
+  threatPatterns          Json     @map("threat_patterns") @default("[]")
+  /// Activity ID that triggered this score
+  triggeringActivityId    String   @map("triggering_activity_id") @db.Uuid
+  /// Whether CIBA escalation was triggered
+  cibaEscalationTriggered Boolean  @default(false) @map("ciba_escalation_triggered")
+  /// Correlation ID
+  correlationId           String   @map("correlation_id")
+  /// Baseline version used for scoring
+  baselineId              String?  @map("baseline_id") @db.Uuid
+  baseline                BehavioralBaseline? @relation(fields: [baselineId], references: [id])
+  /// Scored at timestamp
+  scoredAt                DateTime @default(now()) @map("scored_at")
+
+  @@index([agentSpiffeId])
+  @@index([agentId])
+  @@index([overallScore])
+  @@index([responseLevel])
+  @@index([scoredAt])
+  @@index([agentSpiffeId, scoredAt])
+  @@map("anomaly_scores")
+}
+
+/// Anomaly-triggered CIBA escalation record (Task 14.5).
+/// Links anomaly detection to CIBA human-in-the-loop approval.
+model AnomalyCibaEscalation {
+  id                String   @id @default(uuid()) @db.Uuid
+  /// Anomaly score that triggered the escalation
+  anomalyScoreId    String   @map("anomaly_score_id") @db.Uuid
+  /// Agent SPIFFE ID
+  agentSpiffeId     String   @map("agent_spiffe_id")
+  /// Agent database UUID
+  agentId           String   @map("agent_id") @db.Uuid
+  /// Anomaly score value at time of escalation
+  anomalyScore      Float    @map("anomaly_score")
+  /// Detected threat patterns (JSON)
+  threatPatterns    Json     @map("threat_patterns") @default("[]")
+  /// CIBA auth request ID (from CibaRequest table)
+  cibaAuthReqId     String?  @map("ciba_auth_req_id")
+  /// Sponsor decision
+  sponsorDecision   String   @default("PENDING") @map("sponsor_decision")
+  /// Correlation ID
+  correlationId     String   @map("correlation_id")
+  /// Created timestamp
+  createdAt         DateTime @default(now()) @map("created_at")
+  /// Resolved timestamp
+  resolvedAt        DateTime? @map("resolved_at")
+
+  @@index([agentSpiffeId])
+  @@index([agentId])
+  @@index([sponsorDecision])
+  @@index([correlationId])
+  @@map("anomaly_ciba_escalations")
+}
+
+enum BaselineStatus {
+  LEARNING
+  ACTIVE
+  STALE
+  DISABLED
+}
+
+// ─── Sprint 15: Shadow Agent Discovery ───────────────────────────────────────
+
+/// Discovered shadow agent — an AI agent workload found via scanning that has
+/// no matching WIMSE/SPIFFE registration in the AgentIAM registry.
+/// Per FR-15: "The platform SHALL provide automated discovery of unregistered
+/// AI agents through network traffic analysis, API gateway log inspection,
+/// cloud provider scanning, and MCP server enumeration."
+model ShadowAgent {
+  id               String              @id @default(uuid()) @db.Uuid
+  /// Unique fingerprint of the shadow agent (derived from source + identity)
+  fingerprint      String              @unique
+  /// Display name derived from discovery source
+  displayName      String              @map("display_name")
+  /// Discovery source(s) — JSON array of DiscoverySource values
+  sources          String[]
+  /// Cloud provider if detected via cloud scan
+  cloudProvider    String?             @map("cloud_provider")
+  /// Cloud resource ID (ARN, resource ID, service account email)
+  cloudResourceId  String?             @map("cloud_resource_id")
+  /// Cloud region where the workload was found
+  cloudRegion      String?             @map("cloud_region")
+  /// Estimated SPIFFE trust domain (best effort)
+  estimatedTrustDomain String?         @map("estimated_trust_domain")
+  /// IP address or hostname observed in network traffic
+  observedEndpoint String?             @map("observed_endpoint")
+  /// MCP server URL the agent was connecting to (if found via MCP scan)
+  mcpServerUrl     String?             @map("mcp_server_url")
+  /// Traffic pattern description
+  trafficPattern   String?             @map("traffic_pattern")
+  /// Risk score (0.0 - 1.0) assigned by discovery engine
+  riskScore        Float               @default(0.5) @map("risk_score")
+  /// Estimated agent type based on observed behavior
+  estimatedAgentType String?           @map("estimated_agent_type")
+  /// Estimated human sponsor (best effort from cloud IAM or network context)
+  estimatedSponsor String?             @map("estimated_sponsor")
+  /// Current status of the shadow agent
+  status           ShadowAgentStatus   @default(DISCOVERED)
+  /// Discovery run that first found this agent
+  discoveryRunId   String?             @map("discovery_run_id") @db.Uuid
+  discoveryRun     DiscoveryRun?       @relation(fields: [discoveryRunId], references: [id])
+  /// Quarantine reason (if in QUARANTINED status)
+  quarantineReason String?             @map("quarantine_reason")
+  /// Quarantined at timestamp
+  quarantinedAt    DateTime?           @map("quarantined_at")
+  /// Notification sent at (security team + estimated sponsor)
+  notificationSentAt DateTime?         @map("notification_sent_at")
+  /// Linked registry agent ID (if subsequently registered)
+  registeredAgentId String?            @map("registered_agent_id") @db.Uuid
+  /// CMDB correlation ID (from ServiceNow asset sync)
+  cmdbCorrelationId String?            @map("cmdb_correlation_id")
+  /// First seen timestamp
+  firstSeenAt      DateTime            @default(now()) @map("first_seen_at")
+  /// Last seen timestamp
+  lastSeenAt       DateTime            @default(now()) @map("last_seen_at")
+  /// Created at
+  createdAt        DateTime            @default(now()) @map("created_at")
+  /// Updated at
+  updatedAt        DateTime            @updatedAt @map("updated_at")
+
+  @@index([status])
+  @@index([discoveryRunId])
+  @@index([cloudProvider])
+  @@index([riskScore])
+  @@index([firstSeenAt])
+  @@map("shadow_agents")
+}
+
+/// Discovery run record. Each scheduled or manual scan creates a run.
+/// Per Task 15.6: delta reporting and scheduled scan tracking.
+model DiscoveryRun {
+  id              String          @id @default(uuid()) @db.Uuid
+  /// Human-readable run name
+  name            String
+  /// Discovery sources included in this run
+  sources         String[]
+  /// Run status
+  status          DiscoveryRunStatus @default(RUNNING)
+  /// Total shadow agents found in this run
+  shadowAgentsFound Int            @default(0) @map("shadow_agents_found")
+  /// New shadow agents (not seen in previous run)
+  newAgentsFound   Int            @default(0) @map("new_agents_found")
+  /// Shadow agents no longer observed (delta)
+  agentsRemoved    Int            @default(0) @map("agents_removed")
+  /// Registered agents confirmed in this run
+  registeredAgentsConfirmed Int   @default(0) @map("registered_agents_confirmed")
+  /// Run triggered by (SCHEDULED or MANUAL)
+  triggeredBy     String          @default("MANUAL") @map("triggered_by")
+  /// Scan configuration (JSON)
+  scanConfig      Json            @default("{}") @map("scan_config")
+  /// Error details if run failed
+  errorDetails    String?         @map("error_details")
+  /// Correlation ID for audit trail
+  correlationId   String          @map("correlation_id")
+  /// Run started at
+  startedAt       DateTime        @default(now()) @map("started_at")
+  /// Run completed at
+  completedAt     DateTime?       @map("completed_at")
+  /// Duration in ms
+  durationMs      Int?            @map("duration_ms")
+
+  shadowAgents    ShadowAgent[]
+  scheduledScan   ScheduledScan?  @relation(fields: [scheduledScanId], references: [id])
+  scheduledScanId String?         @map("scheduled_scan_id") @db.Uuid
+
+  @@index([status])
+  @@index([triggeredBy])
+  @@index([startedAt])
+  @@map("discovery_runs")
+}
+
+/// Scheduled discovery scan configuration.
+/// Per Task 15.6: configurable scan frequency (hourly/daily); CMDB integration.
+model ScheduledScan {
+  id              String          @id @default(uuid()) @db.Uuid
+  /// Scan name
+  name            String          @unique
+  /// Human-readable description
+  description     String          @default("")
+  /// Scan enabled flag
+  enabled         Boolean         @default(true)
+  /// Cron expression for schedule (e.g., "0 * * * *" for hourly)
+  cronExpression  String          @map("cron_expression")
+  /// Scan frequency label
+  frequency       ScanFrequency   @default(DAILY)
+  /// Discovery sources to include in this scan
+  sources         String[]
+  /// Scan configuration (JSON)
+  scanConfig      Json            @default("{}") @map("scan_config")
+  /// CMDB integration enabled
+  cmdbEnabled     Boolean         @default(false) @map("cmdb_enabled")
+  /// ServiceNow instance URL for CMDB sync
+  cmdbUrl         String?         @map("cmdb_url")
+  /// Last run timestamp
+  lastRunAt       DateTime?       @map("last_run_at")
+  /// Next scheduled run timestamp
+  nextRunAt       DateTime?       @map("next_run_at")
+  /// Total runs executed
+  runCount        Int             @default(0) @map("run_count")
+  /// Created at
+  createdAt       DateTime        @default(now()) @map("created_at")
+  /// Updated at
+  updatedAt       DateTime        @updatedAt @map("updated_at")
+
+  runs            DiscoveryRun[]
+
+  @@index([enabled])
+  @@index([nextRunAt])
+  @@map("scheduled_scans")
+}
+
+enum ShadowAgentStatus {
+  DISCOVERED
+  QUARANTINED
+  REGISTERED
+  BLOCKED
+  DISMISSED
+}
+
+enum DiscoveryRunStatus {
+  RUNNING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum ScanFrequency {
+  HOURLY
+  DAILY
+  WEEKLY
+  MANUAL
+}
+
+// ─── Sprint 16: SIEM Integration ─────────────────────────────────────────────
+
+/// SIEM forwarding event record. Tracks every event forwarded to external SIEM platforms.
+/// Per FR-11 / Sprint 16 Tasks 16.1–16.3: Splunk, Sentinel, Chronicle integrations.
+model SiemForwardEvent {
+  id               String   @id @default(uuid()) @db.Uuid
+  /// Source audit event ID
+  auditEventId     String   @map("audit_event_id") @db.Uuid
+  /// Target SIEM platform
+  platform         String
+  /// Forwarding status
+  status           String   @default("SUCCESS")
+  /// Number of events forwarded in this batch
+  eventsCount      Int      @default(1) @map("events_count")
+  /// Latency in milliseconds
+  latencyMs        Int      @default(0) @map("latency_ms")
+  /// Error message (if failed)
+  errorMessage     String?  @map("error_message")
+  /// Retry attempt number (0 = first attempt)
+  retryAttempt     Int      @default(0) @map("retry_attempt")
+  /// Correlation ID
+  correlationId    String   @map("correlation_id")
+  /// Forwarded at timestamp
+  forwardedAt      DateTime @default(now()) @map("forwarded_at")
+
+  @@index([platform])
+  @@index([status])
+  @@index([auditEventId])
+  @@index([correlationId])
+  @@index([forwardedAt])
+  @@map("siem_forward_events")
+}
+
+// ─── Sprint 16: Guardian Agent API ───────────────────────────────────────────
+
+/// Registered Guardian Agent. Supervisory AI systems that monitor working agents.
+/// Per FR-13: "The platform SHALL provide APIs for Guardian Agents to query authorization
+/// engines in real-time, receive behavioral anomaly feeds, and invoke emergency revocation."
+model GuardianAgent {
+  id                   String              @id @default(uuid()) @db.Uuid
+  /// Guardian agent name
+  name                 String              @unique
+  /// Guardian agent SPIFFE ID (must be registered in AgentIAM registry)
+  spiffeId             String              @unique @map("spiffe_id")
+  /// Guardian type (MONITOR, ENFORCER, AUDITOR, ORCHESTRATOR)
+  guardianType         String              @map("guardian_type")
+  /// Human-readable description
+  description          String              @default("")
+  /// Agents this guardian monitors (SPIFFE IDs as JSON array; ['*'] = all)
+  monitoredAgents      String[]            @map("monitored_agents")
+  /// Whether anomaly stream subscription is active
+  anomalyStreamEnabled Boolean             @default(true) @map("anomaly_stream_enabled")
+  /// Status
+  status               GuardianAgentStatus @default(ACTIVE)
+  /// API key hash for bearer token authentication (SHA-256 of key)
+  apiKeyHash           String?             @map("api_key_hash")
+  /// Last active timestamp
+  lastActiveAt         DateTime?           @map("last_active_at")
+  /// Registration timestamp
+  registeredAt         DateTime            @default(now()) @map("registered_at")
+  /// Updated timestamp
+  updatedAt            DateTime            @updatedAt @map("updated_at")
+
+  revocationEvents RevocationEvent[]
+
+  @@index([status])
+  @@index([spiffeId])
+  @@map("guardian_agents")
+}
+
+/// Emergency revocation event record. Tracks every emergency kill-switch invocation.
+/// Per FR-4 (AIMS Layer 4) / Sprint 16 Task 16.6:
+/// "Instant kill-switch for any agent identity — revokes all credentials,
+/// terminates sessions, propagates SSF signals globally."
+model RevocationEvent {
+  id                          String             @id @default(uuid()) @db.Uuid
+  /// Agent SPIFFE ID that was revoked
+  agentSpiffeId               String             @map("agent_spiffe_id")
+  /// Agent database UUID
+  agentId                     String             @map("agent_id") @db.Uuid
+  /// Scope of revocation (CREDENTIALS, SESSIONS, ALL)
+  scope                       String
+  /// Reason for revocation
+  reason                      String
+  /// Human-readable justification
+  justification               String             @default("")
+  /// Status of revocation operation
+  status                      RevocationStatus   @default(PENDING)
+  /// Guardian agent that triggered revocation (if guardian-triggered)
+  guardianAgentId             String?            @map("guardian_agent_id") @db.Uuid
+  guardianAgent               GuardianAgent?     @relation(fields: [guardianAgentId], references: [id])
+  /// Actions performed as JSON array of RevocationAction objects
+  actionsPerformed            Json               @default("[]") @map("actions_performed")
+  /// Number of credentials revoked
+  credentialsRevoked          Int                @default(0) @map("credentials_revoked")
+  /// Number of sessions terminated
+  sessionsTerminated          Int                @default(0) @map("sessions_terminated")
+  /// Number of JIT credentials revoked
+  jitCredentialsRevoked       Int                @default(0) @map("jit_credentials_revoked")
+  /// Number of delegation chains terminated
+  delegationChainsTerminated  Int                @default(0) @map("delegation_chains_terminated")
+  /// Whether SSF signal was propagated
+  ssfSignalPropagated         Boolean            @default(false) @map("ssf_signal_propagated")
+  /// Total revocation latency in milliseconds
+  latencyMs                   Int                @default(0) @map("latency_ms")
+  /// Correlation ID
+  correlationId               String             @map("correlation_id")
+  /// Initiated at
+  initiatedAt                 DateTime           @default(now()) @map("initiated_at")
+  /// Completed at
+  completedAt                 DateTime?          @map("completed_at")
+
+  @@index([agentSpiffeId])
+  @@index([agentId])
+  @@index([status])
+  @@index([reason])
+  @@index([correlationId])
+  @@index([initiatedAt])
+  @@map("revocation_events")
+}
+
+enum GuardianAgentStatus {
+  ACTIVE
+  SUSPENDED
+  DEREGISTERED
+}
+
+enum RevocationStatus {
+  PENDING
+  IN_PROGRESS
+  COMPLETED
+  FAILED
+}
+
+// ─── Sprint 17: Compliance Automation & Privacy Controls ───────────────────────
+
+/// SOX Segregation of Duties (SoD) violation record
+/// FR-16 (AIMS Layer 9): agent-initiated financial transaction controls
+model SodViolation {
+  id              String   @id @default(uuid()) @db.Uuid
+  /// Agent SPIFFE ID that triggered the violation
+  agentSpiffeId   String   @map("agent_spiffe_id")
+  agentId         String   @db.Uuid @map("agent_id")
+  agent           Agent    @relation(fields: [agentId], references: [id])
+  /// Financial resource or system being accessed
+  resource        String
+  /// Action attempted (e.g. APPROVE_PAYMENT, INITIATE_TRANSFER)
+  action          String
+  /// SoD rule that was violated
+  ruleId          String   @map("rule_id")
+  ruleName        String   @map("rule_name")
+  /// Whether the action was blocked (always true in enforcement mode)
+  blocked         Boolean  @default(true)
+  /// Correlation ID of the original request
+  correlationId   String   @map("correlation_id")
+  /// Quarter in which this occurred (e.g. "2026-Q1") for evidence packages
+  quarter         String
+  /// ISO timestamp of detection
+  detectedAt      DateTime @default(now()) @map("detected_at")
+  /// Additional metadata
+  metadata        Json?
+
+  @@index([agentSpiffeId])
+  @@index([agentId])
+  @@index([quarter])
+  @@index([detectedAt])
+  @@map("sod_violations")
+}
+
+/// SOX evidence package (quarterly auto-generated bundle)
+model SoxEvidencePackage {
+  id             String    @id @default(uuid()) @db.Uuid
+  quarter        String    @unique
+  /// Number of SoD violations in this quarter
+  violationCount Int       @default(0) @map("violation_count")
+  /// Number of agent-initiated financial transactions audited
+  transactionCount Int     @default(0) @map("transaction_count")
+  /// Package status
+  status         ComplianceEvidenceStatus @default(GENERATING)
+  /// S3/storage URL of the generated package (if applicable)
+  packageUrl     String?   @map("package_url")
+  /// JSON evidence bundle (sampled, not the full dataset)
+  evidenceSummary Json?    @map("evidence_summary")
+  generatedAt    DateTime  @default(now()) @map("generated_at")
+  expiresAt      DateTime? @map("expires_at")
+
+  @@index([quarter])
+  @@index([status])
+  @@map("sox_evidence_packages")
+}
+
+/// HIPAA PHI access record — tracks every agent access to Protected Health Information
+/// FR-16 (AIMS Layer 9): PHI disclosure tracking; minimum necessary enforcement
+model PhiAccessRecord {
+  id              String   @id @default(uuid()) @db.Uuid
+  agentSpiffeId   String   @map("agent_spiffe_id")
+  agentId         String   @db.Uuid @map("agent_id")
+  agent           Agent    @relation(fields: [agentId], references: [id])
+  /// Human sponsor accountable for this access
+  humanSponsor    String?  @map("human_sponsor")
+  /// PHI resource category (e.g. PATIENT_RECORD, PRESCRIPTION, LAB_RESULT)
+  phiCategory     String   @map("phi_category")
+  /// Specific resource identifier (hashed/pseudonymized)
+  resourceId      String   @map("resource_id")
+  /// Scopes requested by the agent
+  requestedScopes String[] @map("requested_scopes")
+  /// Scopes actually granted (minimum necessary enforcement)
+  grantedScopes   String[] @map("granted_scopes")
+  /// Whether the minimum necessary rule was applied (scope reduction)
+  minimumNecessaryApplied Boolean @default(false) @map("minimum_necessary_applied")
+  /// Delegation chain summary (JSON)
+  delegationChain Json?    @map("delegation_chain")
+  /// Correlation ID linking to the full audit event
+  correlationId   String   @map("correlation_id")
+  accessedAt      DateTime @default(now()) @map("accessed_at")
+
+  @@index([agentSpiffeId])
+  @@index([agentId])
+  @@index([phiCategory])
+  @@index([correlationId])
+  @@index([accessedAt])
+  @@map("phi_access_records")
+}
+
+/// HIPAA breach notification package — auto-assembled for potential breaches
+model HipaaBreachNotification {
+  id              String   @id @default(uuid()) @db.Uuid
+  /// Agent involved in the potential breach
+  agentSpiffeId   String   @map("agent_spiffe_id")
+  agentId         String   @db.Uuid @map("agent_id")
+  agent           Agent    @relation(fields: [agentId], references: [id])
+  /// Trigger (ANOMALY_DETECTED, POLICY_VIOLATION, MANUAL_REVIEW)
+  trigger         String
+  /// PHI access records involved
+  phiAccessIds    String[] @map("phi_access_ids")
+  /// Severity assessment
+  severity        String   @default("LOW")
+  status          HipaaBreachStatus @default(PENDING_REVIEW)
+  /// Breach notification package (JSON)
+  notificationPackage Json? @map("notification_package")
+  detectedAt      DateTime @default(now()) @map("detected_at")
+  resolvedAt      DateTime? @map("resolved_at")
+  notes           String?
+
+  @@index([agentSpiffeId])
+  @@index([status])
+  @@index([detectedAt])
+  @@map("hipaa_breach_notifications")
+}
+
+/// GDPR/DPDPA consent record — tracks consent granted to agents for processing personal data
+/// FR-16 (AIMS Layer 9): consent management; data residency enforcement
+model DataSubjectConsent {
+  id              String   @id @default(uuid()) @db.Uuid
+  /// Data subject identifier (pseudonymized)
+  subjectId       String   @map("subject_id")
+  /// Agent SPIFFE ID that has consent
+  agentSpiffeId   String   @map("agent_spiffe_id")
+  agentId         String   @db.Uuid @map("agent_id")
+  agent           Agent    @relation(fields: [agentId], references: [id])
+  /// Legal basis (CONSENT, LEGITIMATE_INTEREST, CONTRACT, LEGAL_OBLIGATION, VITAL_INTEREST, PUBLIC_TASK)
+  legalBasis      String   @map("legal_basis")
+  /// Processing purposes consented to
+  purposes        String[]
+  /// Data categories covered (e.g. CONTACT_DATA, HEALTH_DATA, FINANCIAL_DATA)
+  dataCategories  String[] @map("data_categories")
+  /// Whether consent is currently active
+  active          Boolean  @default(true)
+  /// Consent version (for tracking changes)
+  consentVersion  String   @map("consent_version")
+  /// Data residency region (e.g. EU, US, IN)
+  dataResidency   String?  @map("data_residency")
+  /// Expiration of consent
+  expiresAt       DateTime? @map("expires_at")
+  grantedAt       DateTime @default(now()) @map("granted_at")
+  revokedAt       DateTime? @map("revoked_at")
+  /// Correlation ID of the consent action
+  correlationId   String   @map("correlation_id")
+
+  @@index([subjectId])
+  @@index([agentSpiffeId])
+  @@index([agentId])
+  @@index([active])
+  @@map("data_subject_consents")
+}
+
+/// DSAR (Data Subject Access Request) — GDPR Article 15 / DPDPA
+model DataSubjectAccessRequest {
+  id              String   @id @default(uuid()) @db.Uuid
+  /// Request identifier provided by data subject
+  subjectId       String   @map("subject_id")
+  /// Request type (ACCESS, ERASURE, PORTABILITY, RECTIFICATION, OBJECTION)
+  requestType     String   @map("request_type")
+  status          DsarStatus @default(RECEIVED)
+  /// Agent accesses found for this subject
+  agentAccessIds  String[] @map("agent_access_ids")
+  /// Compiled response package (JSON)
+  responsePackage Json?    @map("response_package")
+  receivedAt      DateTime @default(now()) @map("received_at")
+  dueAt           DateTime @map("due_at")
+  completedAt     DateTime? @map("completed_at")
+  notes           String?
+
+  @@index([subjectId])
+  @@index([status])
+  @@index([receivedAt])
+  @@map("data_subject_access_requests")
+}
+
+/// EU AI Act agent risk classification record
+/// FR-16 (AIMS Layer 9): high-risk AI system classification and documentation
+model EuAiActClassification {
+  id              String   @id @default(uuid()) @db.Uuid
+  agentSpiffeId   String   @unique @map("agent_spiffe_id")
+  agentId         String   @unique @db.Uuid @map("agent_id")
+  agent           Agent    @relation(fields: [agentId], references: [id])
+  /// EU AI Act risk tier (UNACCEPTABLE, HIGH, LIMITED, MINIMAL)
+  riskTier        EuAiActRiskTier @map("risk_tier")
+  /// Classification rationale
+  rationale       String
+  /// High-risk use case category (if applicable, per Annex III)
+  useCaseCategory String?  @map("use_case_category")
+  /// Whether this agent requires CIBA escalation (auto-enforced for HIGH risk)
+  requiresCibaEscalation Boolean @default(false) @map("requires_ciba_escalation")
+  /// Auto-generated documentation package (JSON)
+  documentationPackage Json? @map("documentation_package")
+  /// Human oversight mechanisms in place
+  humanOversightMechanisms String[] @map("human_oversight_mechanisms")
+  /// Conformity assessment status
+  conformityStatus String?  @map("conformity_status")
+  classifiedAt    DateTime @default(now()) @map("classified_at")
+  lastReviewedAt  DateTime? @map("last_reviewed_at")
+  classifiedBy    String?  @map("classified_by")
+  /// Whether classification is active (re-classification creates new record)
+  active          Boolean  @default(true)
+
+  @@index([agentSpiffeId])
+  @@index([riskTier])
+  @@index([active])
+  @@map("eu_ai_act_classifications")
+}
+
+/// Privacy token audit record — tracks claim minimization and opaque token usage
+/// FR-17 (AIMS Layer 8): claim minimization; opaque token preference; PII disclosure limits
+model PrivacyTokenRecord {
+  id              String   @id @default(uuid()) @db.Uuid
+  agentSpiffeId   String   @map("agent_spiffe_id")
+  agentId         String   @db.Uuid @map("agent_id")
+  agent           Agent    @relation(fields: [agentId], references: [id])
+  /// Token type (OPAQUE, JWT, WIT, SVID)
+  tokenType       String   @map("token_type")
+  /// Whether opaque token was used (preferred per IETF draft)
+  opaqueTokenUsed Boolean  @default(false) @map("opaque_token_used")
+  /// Original claim count before minimization
+  originalClaimCount Int   @map("original_claim_count")
+  /// Claim count after minimization
+  minimizedClaimCount Int  @map("minimized_claim_count")
+  /// Whether PII was stripped from cross-domain exchange
+  piiStripped     Boolean  @default(false) @map("pii_stripped")
+  /// Detected PII claim types that were stripped (e.g. email, phone, address)
+  strippedClaims  String[] @map("stripped_claims")
+  correlationId   String   @map("correlation_id")
+  issuedAt        DateTime @default(now()) @map("issued_at")
+
+  @@index([agentSpiffeId])
+  @@index([issuedAt])
+  @@map("privacy_token_records")
+}
+
+enum ComplianceEvidenceStatus {
+  GENERATING
+  READY
+  EXPIRED
+  ERROR
+}
+
+enum HipaaBreachStatus {
+  PENDING_REVIEW
+  UNDER_INVESTIGATION
+  CONFIRMED_BREACH
+  NOT_A_BREACH
+  NOTIFIED
+  CLOSED
+}
+
+enum DsarStatus {
+  RECEIVED
+  IN_PROGRESS
+  COMPLETED
+  REJECTED
+  OVERDUE
+}
+
+enum EuAiActRiskTier {
+  UNACCEPTABLE
+  HIGH
+  LIMITED
+  MINIMAL
+}
+
+// ─── Sprint 18: Access Review & Orphan Detection (Tasks 18.1, 18.2) ─────────
+
+/// Access review campaign — periodic certifications of agent access rights
+/// FR-16 (AIMS Layer 9): access review and recertification workflows
+model AccessReviewCampaign {
+  id              String   @id @default(uuid()) @db.Uuid
+  name            String
+  /// Review cadence: MONTHLY or QUARTERLY
+  reviewCycle     String   @map("review_cycle")
+  status          AccessReviewCampaignStatus @default(DRAFT)
+  createdBy       String   @map("created_by")
+  /// Optional agent type filter applied at campaign creation
+  agentTypeFilter String?  @map("agent_type_filter")
+  /// Optional SPIFFE path prefix filter
+  spiffePathFilter String? @map("spiffe_path_filter")
+  startedAt       DateTime? @map("started_at")
+  dueAt           DateTime  @map("due_at")
+  completedAt     DateTime? @map("completed_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  items           AccessReviewItem[]
+
+  @@index([status])
+  @@index([reviewCycle])
+  @@index([dueAt])
+  @@map("access_review_campaigns")
+}
+
+/// Individual agent review item within a campaign
+model AccessReviewItem {
+  id              String   @id @default(uuid()) @db.Uuid
+  campaignId      String   @db.Uuid @map("campaign_id")
+  campaign        AccessReviewCampaign @relation(fields: [campaignId], references: [id])
+  agentSpiffeId   String   @map("agent_spiffe_id")
+  agentId         String   @db.Uuid @map("agent_id")
+  agent           Agent    @relation(fields: [agentId], references: [id])
+  /// Reviewer assigned — defaults to the agent's human sponsor
+  reviewerId      String   @map("reviewer_id")
+  status          AccessReviewItemStatus @default(PENDING)
+  /// Snapshot of 30-day usage analytics for the reviewer (JSON)
+  usageAnalytics  Json?    @map("usage_analytics")
+  /// Permission utilization snapshot (JSON)
+  permissionUtilization Json? @map("permission_utilization")
+  /// Risk score at time of review snapshot (0–100)
+  riskScore       Float?   @map("risk_score")
+  /// APPROVE | REVOKE | MODIFY
+  decision        String?
+  decisionReason  String?  @map("decision_reason")
+  modificationNotes String? @map("modification_notes")
+  decidedAt       DateTime? @map("decided_at")
+  decidedBy       String?  @map("decided_by")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  @@index([campaignId])
+  @@index([agentSpiffeId])
+  @@index([agentId])
+  @@index([reviewerId])
+  @@index([status])
+  @@map("access_review_items")
+}
+
+/// Orphan agent detection event — agents whose sponsors departed or are inactive
+/// FR-4 (AIMS Layer 4): automated lifecycle; orphaned agents auto-suspended after grace period
+model OrphanDetectionEvent {
+  id              String   @id @default(uuid()) @db.Uuid
+  agentSpiffeId   String   @map("agent_spiffe_id")
+  agentId         String   @db.Uuid @map("agent_id")
+  agent           Agent    @relation(fields: [agentId], references: [id])
+  /// SPONSOR_DEPARTED | NO_ACTIVITY
+  reason          String
+  /// For SPONSOR_DEPARTED: the sponsor who left
+  departedSponsorId   String? @map("departed_sponsor_id")
+  departedSponsorName String? @map("departed_sponsor_name")
+  /// For NO_ACTIVITY: observed inactivity in days
+  inactiveDays        Int?    @map("inactive_days")
+  inactivityThresholdDays Int? @map("inactivity_threshold_days")
+  detectedAt      DateTime  @default(now()) @map("detected_at")
+  gracePeriodDays Int       @default(7) @map("grace_period_days")
+  gracePeriodEndsAt DateTime @map("grace_period_ends_at")
+  suspendedAt     DateTime? @map("suspended_at")
+  reinstatedAt    DateTime? @map("reinstated_at")
+  /// New sponsor assigned on reinstatement
+  newSponsorId    String?   @map("new_sponsor_id")
+  status          OrphanStatus @default(DETECTED)
+  notifiedSecurityTeam Boolean @default(false) @map("notified_security_team")
+  notes           String?
+
+  @@index([agentSpiffeId])
+  @@index([agentId])
+  @@index([status])
+  @@index([detectedAt])
+  @@map("orphan_detection_events")
+}
+
+// ─── Sprint 18: Policy Simulation (Task 18.3) ────────────────────────────────
+
+/// Policy simulation run — "what-if" analysis against 30 days of historical data
+/// FR-10 (AIMS Layer 8): policy simulation before deployment
+model PolicySimulationRun {
+  id              String   @id @default(uuid()) @db.Uuid
+  policyId        String   @map("policy_id")
+  policyName      String   @map("policy_name")
+  /// Proposed policy content being tested
+  proposedContent String   @map("proposed_content") @db.Text
+  /// Baseline (active) policy content at time of simulation
+  baselineContent String   @map("baseline_content") @db.Text
+  /// Days of historical audit data used
+  historyDays     Int      @default(30) @map("history_days")
+  status          PolicySimulationStatus @default(PENDING)
+  /// Total decisions evaluated
+  totalDecisions  Int?     @map("total_decisions")
+  /// Decisions that would change under the proposed policy
+  changedDecisions Int?    @map("changed_decisions")
+  /// Detailed diff report (JSON — SimulationDiffSummary)
+  diffReport      Json?    @map("diff_report")
+  /// Sample of changed decisions (JSON array — PolicyDecisionDiff[])
+  changedDecisionsSample Json? @map("changed_decisions_sample")
+  errorMessage    String?  @map("error_message")
+  createdBy       String   @map("created_by")
+  startedAt       DateTime? @map("started_at")
+  completedAt     DateTime? @map("completed_at")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  @@index([policyId])
+  @@index([status])
+  @@index([createdAt])
+  @@map("policy_simulation_runs")
+}
+
+// ─── Sprint 18: Policy-as-Code Git Integration (Task 18.4) ──────────────────
+
+/// Connected Git repository for policy storage (PR-based review; auto-deploy on merge)
+/// FR-10 (AIMS Layer 8): policy-as-code; Git-backed review workflow
+model PolicyGitRepository {
+  id              String   @id @default(uuid()) @db.Uuid
+  name            String
+  repoUrl         String   @map("repo_url")
+  branch          String   @default("main")
+  policyPath      String   @default("policies/") @map("policy_path")
+  lastSyncedAt    DateTime? @map("last_synced_at")
+  lastSyncStatus  String?  @map("last_sync_status")
+  lastSyncError   String?  @map("last_sync_error")
+  webhookConfigured Boolean @default(false) @map("webhook_configured")
+  /// HMAC secret for webhook signature verification (stored hashed)
+  webhookSecretHash String? @map("webhook_secret_hash")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  deployments     PolicyGitDeployment[]
+
+  @@index([repoUrl])
+  @@map("policy_git_repositories")
+}
+
+/// Policy deployment triggered by a Git push/merge event
+model PolicyGitDeployment {
+  id              String   @id @default(uuid()) @db.Uuid
+  policyId        String   @map("policy_id")
+  policyName      String   @map("policy_name")
+  repoId          String   @db.Uuid @map("repo_id")
+  repo            PolicyGitRepository @relation(fields: [repoId], references: [id])
+  commitSha       String   @map("commit_sha")
+  commitMessage   String   @map("commit_message")
+  sourceBranch    String   @map("source_branch")
+  commitAuthor    String   @map("commit_author")
+  pullRequestNumber Int?   @map("pull_request_number")
+  /// New policy version number after deployment
+  deployedVersion Int?     @map("deployed_version")
+  /// Policy version before this deployment (for rollback)
+  previousVersion Int?     @map("previous_version")
+  status          PolicyGitDeploymentStatus @default(PENDING)
+  validationErrors String[] @map("validation_errors")
+  deployedAt      DateTime @default(now()) @map("deployed_at")
+  deployedBy      String?  @map("deployed_by")
+  rollbackCommitSha String? @map("rollback_commit_sha")
+  rolledBackAt    DateTime? @map("rolled_back_at")
+
+  @@index([policyId])
+  @@index([repoId])
+  @@index([status])
+  @@index([deployedAt])
+  @@map("policy_git_deployments")
+}
+
+// ─── Sprint 18 Enums ──────────────────────────────────────────────────────────
+
+enum AccessReviewCampaignStatus {
+  DRAFT
+  ACTIVE
+  COMPLETED
+  CANCELLED
+}
+
+enum AccessReviewItemStatus {
+  PENDING
+  IN_PROGRESS
+  APPROVED
+  REVOKED
+  MODIFIED
+  ESCALATED
+}
+
+enum OrphanStatus {
+  DETECTED
+  NOTIFIED
+  GRACE_PERIOD
+  SUSPENDED
+  REINSTATED
+  DECOMMISSIONED
+}
+
+enum PolicySimulationStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+enum PolicyGitDeploymentStatus {
+  PENDING
+  VALIDATING
+  DEPLOYED
+  ROLLED_BACK
+  FAILED
+}
+
+// ─── Sprint 19: A2A Protocol Support ─────────────────────────────────────────
+
+/// Stored A2A Agent Card — JSON document advertised at /.well-known/agent.json.
+/// Per A2A v0.3 specification: contains agent identity, capabilities, security,
+/// and endpoint information for discovery and interaction.
+/// Task 19.1: Agent Card parsed, identity claims validated against SPIFFE trust bundle.
+/// Task 19.2: Signed card (v0.3) signature verified and stored.
+model A2AAgentCard {
+  id                    String   @id @default(uuid()) @db.Uuid
+  /// Agent SPIFFE ID (WIMSE identifier from the card's agentId field)
+  agentSpiffeId         String   @unique @map("agent_spiffe_id")
+  /// Human-readable agent name
+  agentName             String   @map("agent_name")
+  /// Full Agent Card JSON (raw document)
+  cardJson              Json     @map("card_json")
+  /// Capabilities declared in the card
+  capabilities          String[]
+  /// A2A protocol version
+  protocolVersion       String   @map("protocol_version")
+  /// Task submission endpoint
+  taskEndpoint          String   @map("task_endpoint")
+  /// Whether identity claim was verified against SPIFFE trust bundle (Task 19.1)
+  identityVerified      Boolean  @default(false) @map("identity_verified")
+  /// Whether the card has a cryptographic signature (Task 19.2)
+  isSigned              Boolean  @default(false) @map("is_signed")
+  /// Whether the signature was successfully verified (Task 19.2)
+  signatureVerified     Boolean  @default(false) @map("signature_verified")
+  /// Signing key fingerprint (SHA-256)
+  signingKeyFingerprint String?  @map("signing_key_fingerprint")
+  /// Trust domain the card belongs to
+  trustDomain           String?  @map("trust_domain")
+  /// Human sponsor email (if declared in card)
+  humanSponsor          String?  @map("human_sponsor")
+  /// Card issuance timestamp
+  cardIssuedAt          DateTime? @map("card_issued_at")
+  /// Card expiration timestamp (null = non-expiring)
+  cardExpiresAt         DateTime? @map("card_expires_at")
+  /// When this card was fetched and validated
+  fetchedAt             DateTime @default(now()) @map("fetched_at")
+  /// When this card was last re-validated
+  lastValidatedAt       DateTime @default(now()) @map("last_validated_at")
+  /// Created timestamp
+  createdAt             DateTime @default(now()) @map("created_at")
+  /// Updated timestamp
+  updatedAt             DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  tasks         A2ATask[]
+  delegationHops A2ADelegationHop[] @relation("DelegatorCard")
+
+  @@index([agentSpiffeId])
+  @@index([trustDomain])
+  @@index([cardExpiresAt])
+  @@map("a2a_agent_cards")
+}
+
+/// A2A Task — represents a unit of cross-agent collaboration.
+/// Per A2A v0.3: tasks progress through states: pending → in-progress → completed/failed/cancelled.
+/// Task 19.3: tokens are scoped to the task lifecycle; auto-revoked on completion/failure.
+/// Task 19.4: delegation chain preserved across A2A boundary.
+model A2ATask {
+  id                    String        @id @default(uuid()) @db.Uuid
+  /// SPIFFE ID of the client (initiating) agent
+  clientAgentSpiffeId   String        @map("client_agent_spiffe_id")
+  /// SPIFFE ID of the server (executing) agent
+  serverAgentSpiffeId   String        @map("server_agent_spiffe_id")
+  /// Agent Card for the server agent (nullable — might not be persisted yet)
+  serverAgentCard       A2AAgentCard? @relation(fields: [serverAgentSpiffeId], references: [agentSpiffeId])
+  /// Current task status
+  status                A2ATaskStatus @default(PENDING)
+  /// Human-readable task description
+  taskDescription       String        @map("task_description")
+  /// Declared task intent (for purpose-bound authorization)
+  taskIntent            String        @map("task_intent")
+  /// Task input payload
+  input                 Json          @default("{}")
+  /// Task output payload (set on completion)
+  output                Json?
+  /// Error message (set on failure)
+  errorMessage          String?       @map("error_message")
+  /// Correlation ID linking all events in this task
+  correlationId         String        @map("correlation_id")
+  /// Delegation chain ID for cross-agent tracking (Task 19.4)
+  chainId               String        @map("chain_id")
+  /// Requested scopes
+  requestedScopes       String[]      @map("requested_scopes")
+  /// SHA-256 fingerprint of the task-scoped token (never store the token)
+  tokenFingerprint      String?       @map("token_fingerprint")
+  /// Task token expiration
+  tokenExpiresAt        DateTime?     @map("token_expires_at")
+  /// Task completion timestamp
+  completedAt           DateTime?     @map("completed_at")
+  /// Created timestamp
+  createdAt             DateTime      @default(now()) @map("created_at")
+  /// Updated timestamp
+  updatedAt             DateTime      @updatedAt @map("updated_at")
+
+  // Relations
+  delegationHops A2ADelegationHop[]
+
+  @@index([clientAgentSpiffeId])
+  @@index([serverAgentSpiffeId])
+  @@index([status])
+  @@index([correlationId])
+  @@index([chainId])
+  @@index([status, tokenExpiresAt])
+  @@map("a2a_tasks")
+}
+
+/// A2A Delegation Hop — represents a single hop in a cross-agent delegation chain.
+/// Per Task 19.4: when client agent delegates to remote agent, full delegation
+/// chain is preserved across the A2A boundary for forensic traceability.
+model A2ADelegationHop {
+  id                  String   @id @default(uuid()) @db.Uuid
+  /// Delegation chain ID (shared across all hops in this chain)
+  chainId             String   @map("chain_id")
+  /// Hop index within the chain (0 = root client agent)
+  depth               Int      @default(0)
+  /// SPIFFE ID of the delegating agent
+  delegatorSpiffeId   String   @map("delegator_spiffe_id")
+  /// SPIFFE ID of the agent receiving the delegation
+  delegateeSpiffeId   String   @map("delegatee_spiffe_id")
+  /// Delegator Agent Card (for identity verification)
+  delegatorCard       A2AAgentCard? @relation("DelegatorCard", fields: [delegatorSpiffeId], references: [agentSpiffeId])
+  /// Scopes granted at this hop (must be subset of parent scopes)
+  scopes              String[]
+  /// Parent scopes (available at previous hop)
+  parentScopes        String[] @map("parent_scopes")
+  /// Associated A2A task
+  taskId              String   @map("task_id") @db.Uuid
+  task                A2ATask  @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  /// Correlation ID for audit trail linkage
+  correlationId       String   @map("correlation_id")
+  /// Whether this delegation hop is still active
+  isActive            Boolean  @default(true) @map("is_active")
+  /// Delegation creation timestamp
+  createdAt           DateTime @default(now()) @map("created_at")
+  /// Delegation expiry (matches task token expiry)
+  expiresAt           DateTime @map("expires_at")
+
+  @@index([chainId])
+  @@index([taskId])
+  @@index([delegatorSpiffeId])
+  @@index([delegateeSpiffeId])
+  @@index([correlationId])
+  @@index([isActive, expiresAt])
+  @@map("a2a_delegation_hops")
+}
+
+enum A2ATaskStatus {
+  PENDING
+  IN_PROGRESS
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+// Sprint 19 AuditAction additions (appended to existing enum via migration)
+// A2A_AGENT_CARD_VALIDATED
+// A2A_AGENT_CARD_SIGNED_VERIFIED
+// A2A_AGENT_CARD_REJECTED
+// A2A_TASK_SUBMITTED
+// A2A_TASK_TOKEN_ISSUED
+// A2A_TASK_TOKEN_VALIDATED
+// A2A_TASK_TOKEN_REVOKED
+// A2A_TASK_STATUS_UPDATED
+// A2A_TASK_COMPLETED
+// A2A_TASK_FAILED
+// A2A_TASK_CANCELLED
+// A2A_DELEGATION_HOP_CREATED
+// A2A_DELEGATION_CHAIN_TRACED
+// A2A_GATEWAY_REQUEST_PROCESSED
+// A2A_GATEWAY_REQUEST_DENIED
+// A2A_INTEGRATION_TEST_COMPLETED
+
+// ─── Sprint 20: Cross-Organizational Federation ───────────────────────────────
+
+/// SPIFFE Federation trust domain configuration (Task 20.1).
+///
+/// Each record represents a bilateral trust relationship with an external
+/// organization's SPIRE server. Trust is established by exchanging trust bundles
+/// (X.509 root CA certificates) via the SPIFFE Federation API.
+model FederationTrustDomain {
+  id                           String   @id @default(uuid()) @db.Uuid
+  /// SPIFFE trust domain name of the federated organization
+  trustDomain                  String   @unique @map("trust_domain")
+  /// Human-readable organization name
+  organizationName             String   @map("organization_name")
+  /// SPIFFE Federation API endpoint URL for bundle refresh
+  bundleEndpointUrl            String   @map("bundle_endpoint_url")
+  /// Bundle endpoint profile (https_web or https_spiffe)
+  bundleEndpointProfile        String   @default("https_web") @map("bundle_endpoint_profile")
+  /// Trust level: FULL | PARTIAL | RESTRICTED | UNTRUSTED
+  trustLevel                   String   @default("RESTRICTED") @map("trust_level")
+  /// Operational status: ACTIVE | PENDING | SUSPENDED | REVOKED | ERROR
+  status                       String   @default("PENDING") @map("status")
+  /// Inter-organization agreement reference (legal/contractual)
+  interOrgAgreementRef         String?  @map("inter_org_agreement_ref")
+  /// Allowed SPIFFE paths in the foreign domain (JSON array; empty = all)
+  allowedPaths                 String[] @map("allowed_paths")
+  /// Maximum delegation depth for cross-domain token chains
+  maxCrossDomainDelegationDepth Int     @default(2) @map("max_cross_domain_delegation_depth")
+  /// SHA-256 fingerprint of the current trust bundle
+  bundleFingerprint            String?  @map("bundle_fingerprint")
+  /// Last time the trust bundle was refreshed
+  bundleLastRefreshedAt        DateTime? @map("bundle_last_refreshed_at")
+  /// Trust bundle expiry
+  bundleExpiresAt              DateTime? @map("bundle_expires_at")
+  /// Number of successful bundle refreshes
+  bundleRefreshCount           Int      @default(0) @map("bundle_refresh_count")
+  createdAt                    DateTime @default(now()) @map("created_at")
+  updatedAt                    DateTime @updatedAt @map("updated_at")
+
+  /// Cross-domain token exchange records for this federation
+  crossDomainExchanges   CrossDomainExchangeRecord[]
+  /// Cross-domain audit entries for this federation
+  crossDomainAuditEntries CrossDomainAuditEntry[]
+
+  @@index([status])
+  @@index([trustLevel])
+  @@map("federation_trust_domains")
+}
+
+/// Records a cross-domain OAuth token exchange (Task 20.2).
+///
+/// Each record represents one federated token exchange via
+/// draft-ietf-oauth-identity-chaining-08.
+model CrossDomainExchangeRecord {
+  id                    String   @id @default(uuid()) @db.Uuid
+  /// Agent SPIFFE ID performing the exchange
+  agentSpiffeId         String   @map("agent_spiffe_id")
+  /// Source trust domain
+  sourceDomain          String   @map("source_domain")
+  /// Target trust domain
+  targetDomain          String   @map("target_domain")
+  /// The federation trust domain record
+  federationId          String   @map("federation_id") @db.Uuid
+  federation            FederationTrustDomain @relation(fields: [federationId], references: [id])
+  /// Exchange type: cross_domain | identity_assertion
+  exchangeType          String   @default("cross_domain") @map("exchange_type")
+  /// Requested scopes
+  requestedScopes       String[] @map("requested_scopes")
+  /// Granted scopes (may be downscoped by federated policy)
+  grantedScopes         String[] @map("granted_scopes")
+  /// Target audience
+  audience              String
+  /// Correlation ID shared across both domains
+  correlationId         String   @map("correlation_id")
+  /// Cross-domain chain ID for audit linkage
+  crossDomainChainId    String   @map("cross_domain_chain_id")
+  /// SHA-256 fingerprint of the source token
+  sourceTokenFingerprint String? @map("source_token_fingerprint")
+  /// SHA-256 fingerprint of the issued target token
+  targetTokenFingerprint String? @map("target_token_fingerprint")
+  /// Whether the exchange succeeded
+  success               Boolean  @default(true)
+  /// Error message if exchange failed
+  errorMessage          String?  @map("error_message")
+  /// Token expiry in the target domain
+  targetTokenExpiresAt  DateTime? @map("target_token_expires_at")
+  createdAt             DateTime @default(now()) @map("created_at")
+
+  @@index([agentSpiffeId])
+  @@index([correlationId])
+  @@index([crossDomainChainId])
+  @@index([sourceDomain, targetDomain])
+  @@map("cross_domain_exchange_records")
+}
+
+/// Cross-domain audit entry for distributed tracing across org boundaries (Task 20.4).
+///
+/// Tamper-evident hash-chained audit entries that link events across
+/// organizational boundaries using shared correlation IDs.
+model CrossDomainAuditEntry {
+  id                    String   @id @default(uuid()) @db.Uuid
+  /// Shared correlation ID (same value in both org-A and org-B audit logs)
+  correlationId         String   @map("correlation_id")
+  /// Cross-domain chain ID linking entries across domains
+  crossDomainChainId    String   @map("cross_domain_chain_id")
+  /// Source organization trust domain
+  sourceDomain          String   @map("source_domain")
+  /// Target organization trust domain
+  targetDomain          String   @map("target_domain")
+  /// The federation trust domain record
+  federationId          String   @map("federation_id") @db.Uuid
+  federation            FederationTrustDomain @relation(fields: [federationId], references: [id])
+  /// Agent SPIFFE ID
+  agentSpiffeId         String   @map("agent_spiffe_id")
+  /// Delegated user subject if present
+  delegatedSubject      String?  @map("delegated_subject")
+  /// Action performed
+  action                String
+  /// Resource accessed
+  resource              String
+  /// Authorization decision: ALLOW | DENY | ESCALATE
+  decision              String
+  /// Federation trust level at time of action
+  federationTrustLevel  String   @map("federation_trust_level")
+  /// Source domain token fingerprint
+  sourceTokenFingerprint String? @map("source_token_fingerprint")
+  /// Target domain token fingerprint
+  targetTokenFingerprint String? @map("target_token_fingerprint")
+  /// SHA-256 hash of this entry (for tamper detection)
+  entryHash             String   @map("entry_hash")
+  /// Hash of previous entry in the chain (GENESIS for first)
+  previousHash          String   @default("GENESIS") @map("previous_hash")
+  /// Additional metadata as JSON
+  metadata              Json     @default("{}")
+  /// Timestamp
+  createdAt             DateTime @default(now()) @map("created_at")
+
+  @@index([correlationId])
+  @@index([crossDomainChainId])
+  @@index([agentSpiffeId])
+  @@index([sourceDomain, targetDomain])
+  @@map("cross_domain_audit_entries")
+}
+
+// ─── Sprint 21: Multi-Tenant SaaS & Data Isolation ───────────────────────────
+
+/// Tenant entity — represents a single SaaS customer organization.
+///
+/// Each tenant gets an isolated SPIFFE trust domain, Keycloak realm,
+/// and OPA policy namespace. Row-level security (RLS) is enforced via
+/// tenantId foreign keys on all major data tables.
+///
+/// Task 21.1–21.3: Data isolation + SPIRE trust domain scoping
+/// Task 21.4: Usage metering via TenantUsageMeter
+/// Task 21.5: Admin RBAC via tenantAdminRole
+model Tenant {
+  id            String   @id @default(uuid()) @db.Uuid
+  /// URL-safe slug, globally unique (e.g., "acme-corp")
+  slug          String   @unique
+  /// Human-readable display name
+  displayName   String   @map("display_name")
+  /// Contact email for the tenant admin
+  adminEmail    String   @map("admin_email")
+  /// Tenant lifecycle status
+  status        TenantStatus @default(PROVISIONING)
+  /// Subscription tier governing rate limits and features
+  tier          TenantTier @default(STARTER)
+  /// Isolated SPIFFE trust domain (e.g., "acme-corp.agentiam.io")
+  spiffeTrustDomain String @unique @map("spiffe_trust_domain")
+  /// Keycloak realm name for this tenant
+  keycloakRealm String   @unique @map("keycloak_realm")
+  /// OPA policy namespace for this tenant (e.g., "agentiam/acme-corp")
+  opaPolicyNamespace String @map("opa_policy_namespace")
+  /// SPIRE server endpoint URL for this tenant's trust domain
+  spireServerEndpoint String? @map("spire_server_endpoint")
+  /// Whether cross-tenant federation is allowed (opt-in; default false per Task 21.3)
+  crossTenantFederationEnabled Boolean @default(false) @map("cross_tenant_federation_enabled")
+  /// JSON: list of allowed federation partner slugs (if cross-tenant enabled)
+  allowedFederationPartners String[] @map("allowed_federation_partners")
+  /// Max agents allowed for this tier
+  maxAgents     Int      @default(10) @map("max_agents")
+  /// Max API calls per day for this tier
+  maxApiCallsPerDay Int  @default(1000) @map("max_api_calls_per_day")
+  /// Metadata / additional configuration (JSON)
+  metadata      Json?    @default("{}")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+  deletedAt     DateTime? @map("deleted_at")
+
+  /// Usage metering records for this tenant
+  usageMeters      TenantUsageMeter[]
+  /// Billing reports generated for this tenant
+  billingReports   TenantBillingReport[]
+  /// Tenant-scoped audit log entries
+  tenantAuditEvents TenantAuditEvent[]
+
+  @@index([status])
+  @@index([tier])
+  @@index([spiffeTrustDomain])
+  @@map("tenants")
+}
+
+/// Real-time usage meter — one record per tenant per metric per day.
+///
+/// Task 21.4: Track agent count, credential issuances, token exchanges, API calls.
+/// Upserted atomically to avoid race conditions in concurrent environments.
+model TenantUsageMeter {
+  id          String   @id @default(uuid()) @db.Uuid
+  tenantId    String   @map("tenant_id") @db.Uuid
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  /// Metric type (see TenantMetricType enum)
+  metricType  TenantMetricType @map("metric_type")
+  /// The day this meter covers (UTC, midnight)
+  meterDate   DateTime @map("meter_date") @db.Date
+  /// Cumulative count for this metric on this day
+  count       Int      @default(0)
+  /// Peak concurrency observed (for CONCURRENT_SESSIONS metric)
+  peakValue   Int?     @map("peak_value")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@unique([tenantId, metricType, meterDate])
+  @@index([tenantId, meterDate])
+  @@index([metricType])
+  @@map("tenant_usage_meters")
+}
+
+/// Monthly billing report generated per tenant.
+///
+/// Task 21.4: Billing report generated per tenant; rate limits enforced per tier.
+model TenantBillingReport {
+  id              String   @id @default(uuid()) @db.Uuid
+  tenantId        String   @map("tenant_id") @db.Uuid
+  tenant          Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  /// Billing period start (UTC)
+  periodStart     DateTime @map("period_start")
+  /// Billing period end (UTC)
+  periodEnd       DateTime @map("period_end")
+  /// Subscription tier active during this period
+  tier            TenantTier
+  /// Total agent registrations during period
+  totalAgentRegistrations Int @default(0) @map("total_agent_registrations")
+  /// Peak active agents during period
+  peakActiveAgents Int     @default(0) @map("peak_active_agents")
+  /// Total credential issuances during period
+  totalCredentialIssuances Int @default(0) @map("total_credential_issuances")
+  /// Total token exchanges during period
+  totalTokenExchanges Int  @default(0) @map("total_token_exchanges")
+  /// Total API calls during period
+  totalApiCalls   Int      @default(0) @map("total_api_calls")
+  /// Total SSF events emitted during period
+  totalSsfEvents  Int      @default(0) @map("total_ssf_events")
+  /// Computed usage cost in USD cents (for SaaS billing)
+  usageCostCents  Int      @default(0) @map("usage_cost_cents")
+  /// Report generation status
+  status          String   @default("DRAFT") @map("status")
+  /// JSON: full metric breakdown
+  metricBreakdown Json?    @map("metric_breakdown")
+  generatedAt     DateTime @default(now()) @map("generated_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  @@index([tenantId, periodStart])
+  @@index([status])
+  @@map("tenant_billing_reports")
+}
+
+/// Tenant-scoped audit log entry — mirrors AuditEvent but scoped to a tenant.
+///
+/// Task 21.1/21.5: Tenant admins see only their data; platform admins see cross-tenant.
+/// Enables tenant-scoped forensic trails without exposing cross-tenant data.
+model TenantAuditEvent {
+  id          String   @id @default(uuid()) @db.Uuid
+  tenantId    String   @map("tenant_id") @db.Uuid
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  /// Reference to the global AuditEvent (if written to the main audit log)
+  auditEventId String? @map("audit_event_id") @db.Uuid
+  /// Action category
+  action      String
+  /// Agent SPIFFE ID performing the action
+  agentSpiffeId String? @map("agent_spiffe_id")
+  /// Resource being accessed
+  resource    String?
+  /// Authorization decision
+  decision    String?
+  /// Correlation ID linking related events
+  correlationId String @map("correlation_id")
+  /// Risk score at time of event (0–100)
+  riskScore   Int?     @map("risk_score")
+  /// Additional structured metadata (JSON)
+  metadata    Json?    @default("{}")
+  timestamp   DateTime @default(now())
+
+  @@index([tenantId, timestamp])
+  @@index([correlationId])
+  @@index([agentSpiffeId])
+  @@map("tenant_audit_events")
+}
+
+enum TenantStatus {
+  PROVISIONING
+  ACTIVE
+  SUSPENDED
+  DEPROVISIONED
+}
+
+enum TenantTier {
+  STARTER
+  PROFESSIONAL
+  ENTERPRISE
+  UNLIMITED
+}
+
+/// Metric types tracked by the usage metering system (Task 21.4).
+enum TenantMetricType {
+  AGENT_REGISTRATIONS
+  ACTIVE_AGENTS
+  CREDENTIAL_ISSUANCES
+  TOKEN_EXCHANGES
+  API_CALLS
+  SSF_EVENTS_EMITTED
+  CIBA_ESCALATIONS
+  SHADOW_AGENTS_DETECTED
+  AUDIT_EVENTS_WRITTEN
+  CONCURRENT_SESSIONS
+}
+
+// ─── End Sprint 21 ────────────────────────────────────────────────────────────
+
+/// Records HTTP Message Signature operations (Task 20.5).
+///
+/// Tracks WIMSE-compliant HTTP Message Signatures used for end-to-end
+/// application-layer authentication through proxy/gateway intermediaries.
+model HttpMessageSignatureRecord {
+  id                    String   @id @default(uuid()) @db.Uuid
+  /// Agent SPIFFE ID that signed the message
+  agentSpiffeId         String   @map("agent_spiffe_id")
+  /// HTTP method (GET, POST, etc.)
+  method                String
+  /// Target URL (path component only for privacy)
+  urlPath               String   @map("url_path")
+  /// Signature label
+  signatureLabel        String   @default("sig1") @map("signature_label")
+  /// Key ID used for signing
+  keyId                 String   @map("key_id")
+  /// Algorithm used
+  algorithm             String
+  /// Signed components (JSON array)
+  signedComponents      String[] @map("signed_components")
+  /// SHA-256 fingerprint of the signing credential
+  credentialFingerprint String   @map("credential_fingerprint")
+  /// Signature created timestamp (Unix epoch)
+  sigCreated            Int      @map("sig_created")
+  /// Signature expires timestamp (Unix epoch)
+  sigExpires            Int      @map("sig_expires")
+  /// Operation type: SIGN | VERIFY
+  operationType         String   @map("operation_type")
+  /// Whether verification succeeded (for VERIFY operations)
+  verificationSuccess   Boolean? @map("verification_success")
+  /// Verification failure reason
+  verificationFailure   String?  @map("verification_failure")
+  /// Correlation ID for audit linkage
+  correlationId         String   @map("correlation_id")
+  createdAt             DateTime @default(now()) @map("created_at")
+
+  @@index([agentSpiffeId])
+  @@index([correlationId])
+  @@index([operationType, verificationSuccess])
+  @@map("http_message_signature_records")
+}
+
+// ─── Sprint 23: FAIR Risk Quantification ─────────────────────────────────────
+
+/// Persisted FAIR risk score per agent. Cached result of Monte Carlo simulation.
+/// Used by the risk prioritization dashboard (Task 23.2).
+model AgentRiskScore {
+  id                   String   @id @default(uuid()) @db.Uuid
+  /// Agent database ID (one-to-one with Agent)
+  agentId              String   @unique @map("agent_id") @db.Uuid
+  agent                Agent    @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  /// Agent SPIFFE ID (denormalized for query performance)
+  agentSpiffeId        String   @map("agent_spiffe_id")
+  /// Composite risk score (0–100)
+  riskScore            Float    @map("risk_score")
+  /// Risk tier: CRITICAL/HIGH/MEDIUM/LOW/MINIMAL
+  riskTier             String   @map("risk_tier")
+  /// Annual Loss Expectancy in USD (mean of Monte Carlo distribution)
+  annualLossExpectancy Float    @map("annual_loss_expectancy")
+  /// Mean Loss Event Frequency (events per year)
+  lefMean              Float    @map("lef_mean")
+  /// Mean Loss Magnitude per event (USD)
+  lmMean               Float    @map("lm_mean")
+  /// Value at Risk at 90th percentile (USD)
+  valueAtRisk          Float    @map("value_at_risk")
+  /// Top risk drivers (JSON array of {factor, contribution})
+  topRiskDrivers       Json     @default("[]") @map("top_risk_drivers")
+  /// Highest-priority remediation action
+  primaryRemediation   String   @default("") @map("primary_remediation")
+  /// When the risk score was computed
+  computedAt           DateTime @map("computed_at")
+  createdAt            DateTime @default(now()) @map("created_at")
+  updatedAt            DateTime @updatedAt @map("updated_at")
+
+  @@index([riskScore])
+  @@index([riskTier])
+  @@index([annualLossExpectancy])
+  @@index([computedAt])
+  @@map("agent_risk_scores")
+}
+
+// ─── Sprint 23: Agent Marketplace Governance ─────────────────────────────────
+
+/// Marketplace agent listing — third-party agents submitted for enterprise access.
+/// Per AIMS Layer 8 (Policy), Task 23.3: approval workflow, sandbox testing, monitoring.
+model MarketplaceAgent {
+  id                 String    @id @default(uuid()) @db.Uuid
+  name               String
+  description        String
+  longDescription    String?   @map("long_description")
+  version            String
+  semver             String
+  category           String
+  publisherName      String    @map("publisher_name")
+  publisherEmail     String    @map("publisher_email")
+  organizationUrl    String?   @map("organization_url")
+  requiredScopes     String[]  @map("required_scopes")
+  optionalScopes     String[]  @default([]) @map("optional_scopes")
+  tags               String[]  @default([])
+  documentationUrl   String?   @map("documentation_url")
+  containerImage     String?   @map("container_image")
+  imageDigest        String?   @map("image_digest")
+  /// Lifecycle status: SUBMITTED/UNDER_REVIEW/SANDBOX_TESTING/APPROVED/REJECTED/SUSPENDED/DEPRECATED
+  status             String    @default("SUBMITTED")
+  /// Security rating: A/B/C/D/F/PENDING
+  securityRating     String    @default("PENDING") @map("security_rating")
+  /// Security score 0–100
+  securityScore      Int       @default(0) @map("security_score")
+  /// Attestation level: NONE/BASIC/STANDARD/HIGH/HARDWARE_BACKED
+  attestationLevel   String    @default("NONE") @map("attestation_level")
+  /// Number of enterprise installations
+  installationCount  Int       @default(0) @map("installation_count")
+  /// Average enterprise rating (0–5)
+  averageRating      Float     @default(0) @map("average_rating")
+  reviewCount        Int       @default(0) @map("review_count")
+  /// Pre-configured policy template (JSON) for one-click provisioning
+  policyTemplate     Json?     @map("policy_template")
+  submittedAt        DateTime  @default(now()) @map("submitted_at")
+  approvedAt         DateTime? @map("approved_at")
+  updatedAt          DateTime  @updatedAt @map("updated_at")
+
+  securityAssessments MarketplaceSecurityAssessment[]
+  sandboxTests        MarketplaceSandboxTest[]
+  workflowSteps       MarketplaceWorkflowStep[]
+  installations       MarketplaceInstallation[]
+
+  @@index([status])
+  @@index([category])
+  @@index([securityScore])
+  @@index([publisherEmail])
+  @@map("marketplace_agents")
+}
+
+/// Approval workflow step for a marketplace agent.
+model MarketplaceWorkflowStep {
+  id                  String    @id @default(uuid()) @db.Uuid
+  marketplaceAgentId  String    @map("marketplace_agent_id") @db.Uuid
+  marketplaceAgent    MarketplaceAgent @relation(fields: [marketplaceAgentId], references: [id], onDelete: Cascade)
+  /// Step name: SUBMISSION_REVIEW/SECURITY_ASSESSMENT/SANDBOX_TESTING/FINAL_APPROVAL/REJECTION
+  step                String
+  /// Step status: PENDING/IN_PROGRESS/COMPLETED/FAILED/SKIPPED
+  status              String    @default("PENDING")
+  assigneeId          String?   @map("assignee_id")
+  assigneeName        String?   @map("assignee_name")
+  notes               String?
+  completedAt         DateTime? @map("completed_at")
+  createdAt           DateTime  @default(now()) @map("created_at")
+
+  @@index([marketplaceAgentId])
+  @@index([status])
+  @@map("marketplace_workflow_steps")
+}
+
+/// Automated security assessment for a marketplace agent.
+model MarketplaceSecurityAssessment {
+  id                  String   @id @default(uuid()) @db.Uuid
+  marketplaceAgentId  String   @map("marketplace_agent_id") @db.Uuid
+  marketplaceAgent    MarketplaceAgent @relation(fields: [marketplaceAgentId], references: [id], onDelete: Cascade)
+  assessorId          String   @map("assessor_id")
+  assessorName        String   @map("assessor_name")
+  /// Security rating: A/B/C/D/F
+  rating              String
+  /// Security score 0–100
+  score               Int
+  /// Findings (JSON array)
+  findings            Json     @default("[]")
+  requestedPermissions String[] @map("requested_permissions")
+  approvedPermissions  String[] @map("approved_permissions")
+  passed              Boolean
+  assessedAt          DateTime @default(now()) @map("assessed_at")
+  validUntil          DateTime @map("valid_until")
+
+  @@index([marketplaceAgentId])
+  @@index([passed])
+  @@map("marketplace_security_assessments")
+}
+
+/// Sandbox test result for a marketplace agent.
+model MarketplaceSandboxTest {
+  id                      String   @id @default(uuid()) @db.Uuid
+  marketplaceAgentId      String   @map("marketplace_agent_id") @db.Uuid
+  marketplaceAgent        MarketplaceAgent @relation(fields: [marketplaceAgentId], references: [id], onDelete: Cascade)
+  scenariosRun            Int      @map("scenarios_run")
+  scenariosPassed         Int      @map("scenarios_passed")
+  scenariosFailed         Int      @map("scenarios_failed")
+  anomalousActivity       Boolean  @default(false) @map("anomalous_activity")
+  anomalyDetails          String[] @default([]) @map("anomaly_details")
+  exfiltrationAttempts    Int      @default(0) @map("exfiltration_attempts")
+  escalationAttempts      Int      @default(0) @map("escalation_attempts")
+  networkCallsTotal       Int      @default(0) @map("network_calls_total")
+  unauthorizedNetworkCalls Int     @default(0) @map("unauthorized_network_calls")
+  testDurationMs          Int      @map("test_duration_ms")
+  testStartedAt           DateTime @map("test_started_at")
+  testCompletedAt         DateTime @default(now()) @map("test_completed_at")
+  passed                  Boolean
+
+  @@index([marketplaceAgentId])
+  @@index([passed])
+  @@map("marketplace_sandbox_tests")
+}
+
+/// Enterprise installation of an approved marketplace agent.
+model MarketplaceInstallation {
+  id                  String   @id @default(uuid()) @db.Uuid
+  marketplaceAgentId  String   @map("marketplace_agent_id") @db.Uuid
+  marketplaceAgent    MarketplaceAgent @relation(fields: [marketplaceAgentId], references: [id])
+  tenantId            String   @map("tenant_id")
+  deployedSpiffeId    String   @unique @map("deployed_spiffe_id")
+  appliedPolicies     Json     @default("{}") @map("applied_policies")
+  grantedScopes       String[] @map("granted_scopes")
+  monitoringEnabled   Boolean  @default(true) @map("monitoring_enabled")
+  installedAt         DateTime @default(now()) @map("installed_at")
+  lastActiveAt        DateTime? @map("last_active_at")
+  /// Status: ACTIVE/SUSPENDED/UNINSTALLED
+  status              String   @default("ACTIVE")
+
+  @@index([marketplaceAgentId])
+  @@index([tenantId])
+  @@index([status])
+  @@map("marketplace_installations")
+}
+
+// ─── Sprint 23: Agent Economic Identity Foundation ────────────────────────────
+
+/// Economic identity credential for agent financial operations.
+/// Per AIMS Layer 6, Task 23.5: FAPI 2.0 aligned, DPoP-bound, short-lived.
+model EconomicIdentityCredential {
+  id                    String   @id @default(uuid()) @db.Uuid
+  agentId               String   @map("agent_id") @db.Uuid
+  agentSpiffeId         String   @map("agent_spiffe_id")
+  /// Issuing authorization server URL
+  issuer                String
+  /// FAPI 2.0 profile: BASELINE or ADVANCED
+  fapiProfile           String   @map("fapi_profile")
+  /// DPoP key thumbprint (JWK SHA-256, base64url)
+  dpopKeyThumbprint     String   @map("dpop_key_thumbprint")
+  /// Permitted payment intent categories
+  permittedIntents      String[] @map("permitted_intents")
+  /// Maximum single transaction value (USD)
+  maxTransactionValue   Float    @map("max_transaction_value")
+  /// Maximum daily transaction volume (USD)
+  maxDailyVolume        Float    @map("max_daily_volume")
+  /// Daily volume consumed so far
+  dailyVolumeUsed       Float    @default(0) @map("daily_volume_used")
+  /// Permitted currencies (ISO 4217)
+  permittedCurrencies   String[] @map("permitted_currencies")
+  issuedAt              DateTime @default(now()) @map("issued_at")
+  expiresAt             DateTime @map("expires_at")
+  /// Whether CIBA approval is required for each use
+  requiresCibaApproval  Boolean  @default(false) @map("requires_ciba_approval")
+  /// USD threshold above which CIBA is required
+  cibaThresholdUsd      Float    @default(1000) @map("ciba_threshold_usd")
+  /// Status: ACTIVE/REVOKED/EXPIRED
+  status                String   @default("ACTIVE")
+  createdAt             DateTime @default(now()) @map("created_at")
+  updatedAt             DateTime @updatedAt @map("updated_at")
+
+  transactionIntents    TransactionIntentRecord[]
+
+  @@index([agentSpiffeId, status])
+  @@index([expiresAt])
+  @@index([status])
+  @@map("economic_identity_credentials")
+}
+
+/// Transaction Intent Record — tracks issued Transaction Intent Tokens for audit.
+model TransactionIntentRecord {
+  id                    String   @id @default(uuid()) @db.Uuid
+  /// JWT token ID (jti)
+  tokenId               String   @unique @map("token_id")
+  agentSpiffeId         String   @map("agent_spiffe_id")
+  credentialId          String   @map("credential_id") @db.Uuid
+  credential            EconomicIdentityCredential @relation(fields: [credentialId], references: [id])
+  audience              String
+  intentCategory        String   @map("intent_category")
+  intentDescription     String   @map("intent_description")
+  amount                Float
+  currency              String
+  merchantId            String   @map("merchant_id")
+  merchantName          String   @map("merchant_name")
+  lineItems             Json     @default("[]") @map("line_items")
+  businessJustification String?  @map("business_justification")
+  humanSponsorId        String?  @map("human_sponsor_id") @db.Uuid
+  cibaRequired          Boolean  @default(false) @map("ciba_required")
+  correlationId         String   @map("correlation_id")
+  expiresAt             DateTime @map("expires_at")
+  /// Status: ISSUED/USED/EXPIRED/REVOKED
+  status                String   @default("ISSUED")
+  createdAt             DateTime @default(now()) @map("created_at")
+
+  @@index([agentSpiffeId])
+  @@index([correlationId])
+  @@index([status, expiresAt])
+  @@map("transaction_intent_records")
+}
+
+// ─── Sprint 23: API Rate Limiting and Metering ────────────────────────────────
+
+/// Rate limit rule definition. Per Task 23.6: per-agent, per-tenant, per-API.
+model RateLimitRule {
+  id               String    @id @default(uuid()) @db.Uuid
+  name             String
+  /// Scope: AGENT/TENANT/API_ENDPOINT/AGENT_ENDPOINT/TENANT_ENDPOINT
+  scope            String
+  /// Target agent SPIFFE ID (null = all agents)
+  agentSpiffeId    String?   @map("agent_spiffe_id")
+  /// Target tenant ID (null = all tenants)
+  tenantId         String?   @map("tenant_id")
+  /// API endpoint pattern (glob, e.g., '/api/v1/agents/*')
+  endpointPattern  String?   @map("endpoint_pattern")
+  maxRequests      Int       @map("max_requests")
+  /// Window: SECOND/MINUTE/HOUR/DAY
+  window           String
+  /// Additional burst allowance above maxRequests
+  burstAllowance   Int       @default(0) @map("burst_allowance")
+  /// Action on limit exceeded: REJECT/THROTTLE/QUEUE/LOG_ONLY
+  action           String    @default("REJECT")
+  enabled          Boolean   @default(true)
+  /// Priority — lower number = evaluated first
+  priority         Int       @default(100)
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+
+  @@index([scope, enabled])
+  @@index([agentSpiffeId])
+  @@index([tenantId])
+  @@index([priority])
+  @@map("rate_limit_rules")
+}
+
+/// API usage record for metering and analytics.
+model ApiUsageRecord {
+  id             String   @id @default(uuid()) @db.Uuid
+  agentSpiffeId  String?  @map("agent_spiffe_id")
+  tenantId       String?  @map("tenant_id")
+  endpoint       String
+  method         String
+  statusCode     Int      @map("status_code")
+  wasLimited     Boolean  @default(false) @map("was_limited")
+  appliedRuleId  String?  @map("applied_rule_id") @db.Uuid
+  latencyMs      Int      @map("latency_ms")
+  requestBytes   Int?     @map("request_bytes")
+  responseBytes  Int?     @map("response_bytes")
+  correlationId  String   @map("correlation_id")
+  timestamp      DateTime @default(now())
+
+  @@index([agentSpiffeId, timestamp])
+  @@index([tenantId, timestamp])
+  @@index([endpoint, timestamp])
+  @@index([wasLimited])
+  @@index([timestamp])
+  @@map("api_usage_records")
+}
+
+/// Overage alert — triggered when usage crosses configured thresholds.
+model OverageAlert {
+  id                      String   @id @default(uuid()) @db.Uuid
+  configId                String   @map("config_id")
+  ruleId                  String   @map("rule_id") @db.Uuid
+  entityKey               String   @map("entity_key")
+  currentUsagePercentage  Float    @map("current_usage_percentage")
+  currentCount            Int      @map("current_count")
+  maxRequests             Int      @map("max_requests")
+  /// Alert channel: EMAIL/WEBHOOK/SLACK/SSF_SIGNAL
+  alertChannel            String   @map("alert_channel")
+  alertSentAt             DateTime @default(now()) @map("alert_sent_at")
+  acknowledged            Boolean  @default(false)
+  acknowledgedAt          DateTime? @map("acknowledged_at")
+
+  @@index([ruleId])
+  @@index([entityKey])
+  @@index([alertSentAt])
+  @@index([acknowledged])
+  @@map("overage_alerts")
+}
+
+// ─── Sprint 12.2 / AAuth: Mission Contracts ───────────────────────────────────
+// Per draft-hardt-aauth-protocol-01: missions are natural-language,
+// agent-proposed, Person-Server-approved authorization contexts spanning
+// multiple resources.
+
+/// AAuth Mission — proposed by an agent, approved by the Person Server.
+/// The approved blob is immutable; s256 = base64url(SHA-256(blobBytes)).
+model Mission {
+  id           String        @id @default(uuid()) @db.Uuid
+  agentId      String        @map("agent_id") @db.Uuid
+  agent        Agent         @relation(fields: [agentId], references: [id])
+  /// HTTPS URL of the approving Person Server
+  approver     String
+  /// base64url SHA-256 of blobBytes — set on approval, immutable thereafter
+  s256         String?       @unique
+  /// Markdown description of the mission scope
+  description  String
+  /// Raw bytes of the approved blob for s256 verification (immutable)
+  blobBytes    Bytes?        @map("blob_bytes")
+  approvedAt   DateTime?     @map("approved_at")
+  status       MissionStatus @default(PENDING)
+  /// Capability strings granted (e.g., "interaction", "payment")
+  capabilities String[]      @default([])
+  createdAt    DateTime      @default(now()) @map("created_at")
+  updatedAt    DateTime      @updatedAt @map("updated_at")
+
+  tools      MissionTool[]
+  logEntries MissionLogEntry[]
+
+  @@index([agentId])
+  @@index([status])
+  @@map("missions")
+}
+
+/// Tool listed in a mission proposal or approval.
+model MissionTool {
+  id          String  @id @default(uuid()) @db.Uuid
+  missionId   String  @map("mission_id") @db.Uuid
+  mission     Mission @relation(fields: [missionId], references: [id], onDelete: Cascade)
+  name        String
+  description String
+  /// true = included in approved_tools; false = proposed but not approved
+  approved    Boolean @default(false)
+
+  @@index([missionId])
+  @@map("mission_tools")
+}
+
+/// Ordered log of all agent↔PS interactions within a mission.
+/// Used by the PS to evaluate whether each new request is consistent
+/// with the mission's intent.
+model MissionLogEntry {
+  id        String              @id @default(uuid()) @db.Uuid
+  missionId String              @map("mission_id") @db.Uuid
+  mission   Mission             @relation(fields: [missionId], references: [id], onDelete: Cascade)
+  entryType MissionLogEntryType @map("entry_type")
+  payload   Json
+  createdAt DateTime            @default(now()) @map("created_at")
+
+  @@index([missionId])
+  @@index([createdAt])
+  @@map("mission_log_entries")
+}
+
+enum MissionStatus {
+  PENDING
+  ACTIVE
+  TERMINATED
+}
+
+enum MissionLogEntryType {
+  TOKEN_REQUEST
+  PERMISSION_REQUEST
+  AUDIT_RECORD
+  INTERACTION_REQUEST
+  COMPLETION
+}

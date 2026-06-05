@@ -1,0 +1,265 @@
+---
+# AgentIAM Kubernetes NetworkPolicies — Service-to-Service Isolation
+#
+# OWASP A04 (Insecure Design) / OWASP A05 (Security Misconfiguration):
+# Without NetworkPolicies every pod in the cluster can initiate connections to
+# every other pod. This flat network model means a compromised agent container
+# can reach the database, Redis, or SPIRE server directly without going through
+# the AgentIAM API layer, bypassing all authentication and audit controls.
+#
+# These policies implement a least-privilege network segmentation:
+#
+#   admin-console  ──(HTTPS:3000)──►  server
+#   server         ──(TCP:5432)──►    postgres
+#   server         ──(TCP:6379)──►    redis
+#   server         ──(TCP:8181)──►    opa
+#   server         ──(TCP:8081)──►    spire-server
+#   keycloak       ──(TCP:5432)──►    postgres   (realm persistence)
+#   spire-agent    ──(TCP:8081)──►    spire-server
+#   prometheus     ──(TCP:3000)──►    server      (metrics scrape)
+#   ingress        ──(TCP:3000)──►    server
+#
+# All other ingress is denied by default per the default-deny policies below.
+#
+# Apply with:
+#   kubectl apply -n agentiam -f infrastructure/k8s/network-policies.yaml
+
+# ─── Default deny-all ingress ─────────────────────────────────────────────────
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: agentiam
+  labels:
+    app.kubernetes.io/part-of: agentiam-platform
+    app.kubernetes.io/component: network-policy
+spec:
+  podSelector: {}   # applies to ALL pods in the namespace
+  policyTypes:
+    - Ingress
+
+---
+# ─── AgentIAM Server ──────────────────────────────────────────────────────────
+# Accepts inbound HTTPS from:
+#   - The Nginx ingress controller (external user traffic)
+#   - The admin-console pod (UI → API calls)
+#   - Prometheus (metrics scraping)
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-server-ingress
+  namespace: agentiam
+  labels:
+    app.kubernetes.io/part-of: agentiam-platform
+    app.kubernetes.io/component: network-policy
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: agentiam-server
+  policyTypes:
+    - Ingress
+  ingress:
+    # Ingress controller → server (external traffic)
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 3000
+    # Admin-console → server (same namespace)
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentiam-admin-console
+      ports:
+        - protocol: TCP
+          port: 3000
+    # Prometheus → server (metrics)
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - protocol: TCP
+          port: 3000
+
+---
+# ─── PostgreSQL ───────────────────────────────────────────────────────────────
+# Accepts connections only from the AgentIAM server and Keycloak.
+# Direct database access from agent pods or external sources is denied.
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-postgres-ingress
+  namespace: agentiam
+  labels:
+    app.kubernetes.io/part-of: agentiam-platform
+    app.kubernetes.io/component: network-policy
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: postgresql
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentiam-server
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: keycloak
+      ports:
+        - protocol: TCP
+          port: 5432
+
+---
+# ─── Redis ────────────────────────────────────────────────────────────────────
+# Accepts connections only from the AgentIAM server.
+# Redis has no authentication by default in many deployments; restricting
+# network access is the primary security control.
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-redis-ingress
+  namespace: agentiam
+  labels:
+    app.kubernetes.io/part-of: agentiam-platform
+    app.kubernetes.io/component: network-policy
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: redis
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentiam-server
+      ports:
+        - protocol: TCP
+          port: 6379
+
+---
+# ─── OPA Policy Engine ────────────────────────────────────────────────────────
+# Accepts queries only from the AgentIAM server.
+# The OPA REST API must not be reachable from agent workloads directly.
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-opa-ingress
+  namespace: agentiam
+  labels:
+    app.kubernetes.io/part-of: agentiam-platform
+    app.kubernetes.io/component: network-policy
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: opa
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentiam-server
+      ports:
+        - protocol: TCP
+          port: 8181
+
+---
+# ─── Keycloak ─────────────────────────────────────────────────────────────────
+# Accepts OIDC/OAuth2 requests from:
+#   - The AgentIAM server (token verification, realm queries)
+#   - The admin-console (OIDC login redirect)
+#   - The ingress controller (admin UI access)
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-keycloak-ingress
+  namespace: agentiam
+  labels:
+    app.kubernetes.io/part-of: agentiam-platform
+    app.kubernetes.io/component: network-policy
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: keycloak
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentiam-server
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentiam-admin-console
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8080
+        - protocol: TCP
+          port: 8443
+
+---
+# ─── SPIRE Server (namespace: spire) ─────────────────────────────────────────
+# Accepts workload attestation connections only from SPIRE agents.
+# AgentIAM server can query the SPIRE admin API for SVID operations.
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-spire-server-ingress
+  namespace: spire
+  labels:
+    app.kubernetes.io/part-of: agentiam-platform
+    app.kubernetes.io/component: network-policy
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: spire-server
+  policyTypes:
+    - Ingress
+  ingress:
+    # SPIRE agents — attestation and bundle exchange
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: spire
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: spire-agent
+      ports:
+        - protocol: TCP
+          port: 8081
+    # AgentIAM server — SVID operations (federation, provisioning)
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agentiam
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentiam-server
+      ports:
+        - protocol: TCP
+          port: 8081

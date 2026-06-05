@@ -1,0 +1,37 @@
+{
+  "name": "agentiam",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Enterprise-grade Identity and Access Management for AI Agents — IETF AIMS/WIMSE aligned",
+  "license": "UNLICENSED",
+  "scripts": {
+    "build": "npm run build --workspaces",
+    "lint": "npm run lint --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "test:cov": "npm run test:cov --workspaces --if-present",
+    "format": "prettier --write \"packages/*/src/**/*.ts\"",
+    "format:check": "prettier --check \"packages/*/src/**/*.ts\"",
+    "db:migrate": "npm run db:migrate --workspace=packages/server",
+    "db:generate": "npm run db:generate --workspace=packages/server",
+    "db:seed": "npm run db:seed --workspace=packages/server",
+    "db:studio": "npm run db:studio --workspace=packages/server",
+    "dev": "npm run start:dev --workspace=packages/server",
+    "docker:up": "docker compose -f infrastructure/docker/docker-compose.yml up -d",
+    "docker:down": "docker compose -f infrastructure/docker/docker-compose.yml down"
+  },
+  "workspaces": [
+    "packages/shared",
+    "packages/server",
+    "packages/sdk-typescript",
+    "packages/cli",
+    "packages/admin-console"
+  ],
+  "devDependencies": {
+    "prettier": "^3.2.0",
+    "typescript": "^5.4.0"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "npm": ">=10.0.0"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "outDir": "./dist",
+    "baseUrl": ".",
+    "paths": {
+      "@agentiam/shared": ["../packages/shared/src"],
+      "@agentiam/shared/*": ["../packages/shared/src/*"],
+      "@agentiam/sdk": ["../packages/sdk-typescript/src"],
+      "@agentiam/sdk/*": ["../packages/sdk-typescript/src/*"]
+    },
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "strictNullChecks": true
+  },
+  "include": ["**/*.ts"],
+  "exclude": ["dist"]
+}

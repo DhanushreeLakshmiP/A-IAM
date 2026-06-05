@@ -1,0 +1,24 @@
+{
+  "name": "@agentiam/cli",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AgentIAM CLI — Agent identity management from the command line",
+  "main": "dist/index.js",
+  "bin": {
+    "agentiam": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "ts-node src/index.ts",
+    "lint": "eslint 'src/**/*.ts'"
+  },
+  "dependencies": {
+    "@agentiam/shared": "*",
+    "commander": "^12.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "ts-node": "^10.9.0",
+    "typescript": "^5.4.0"
+  }
+}

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: spire-agent
+description: SPIRE Agent DaemonSet for AgentIAM workload identity (AIMS Layer 3-4)
+type: application
+version: 0.1.0
+appVersion: "1.9.0"

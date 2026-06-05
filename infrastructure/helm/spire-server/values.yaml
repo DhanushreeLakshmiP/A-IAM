@@ -1,0 +1,47 @@
+# SPIRE Server configuration for AgentIAM
+# Implements AIMS Layer 3 (Attestation) and Layer 4 (Provisioning)
+
+image:
+  repository: ghcr.io/spiffe/spire-server
+  tag: "1.9.0"
+  pullPolicy: IfNotPresent
+
+trustDomain: agentiam.local
+
+server:
+  port: 8081
+  logLevel: INFO
+  # CA configuration
+  caSubject:
+    country: US
+    organization: AgentIAM
+    commonName: AgentIAM SPIRE CA
+  caTTL: 24h
+  defaultSVIDTTL: 1h
+
+  # Node attestation
+  nodeAttestors:
+    - k8sPsat:
+        clusters:
+          agentiam-dev:
+            serviceAccountAllowList:
+              - "spire:spire-agent"
+
+  # Datastore
+  datastore:
+    plugin: sql
+    database:
+      type: sqlite3
+      connectionString: /run/spire/data/datastore.sqlite3
+
+persistence:
+  enabled: true
+  size: 1Gi
+
+resources:
+  limits:
+    cpu: 200m
+    memory: 256Mi
+  requests:
+    cpu: 100m
+    memory: 128Mi

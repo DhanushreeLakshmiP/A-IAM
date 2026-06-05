@@ -1,0 +1,54 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-server-config
+  namespace: {{ .Release.Namespace }}
+data:
+  server.conf: |
+    server {
+      bind_address = "0.0.0.0"
+      bind_port = "{{ .Values.server.port }}"
+      trust_domain = "{{ .Values.trustDomain }}"
+      data_dir = "/run/spire/data"
+      log_level = "{{ .Values.server.logLevel }}"
+      ca_subject {
+        country = ["{{ .Values.server.caSubject.country }}"]
+        organization = ["{{ .Values.server.caSubject.organization }}"]
+        common_name = "{{ .Values.server.caSubject.commonName }}"
+      }
+      ca_ttl = "{{ .Values.server.caTTL }}"
+      default_x509_svid_ttl = "{{ .Values.server.defaultSVIDTTL }}"
+    }
+
+    plugins {
+      DataStore "sql" {
+        plugin_data {
+          database_type = "{{ .Values.server.datastore.database.type }}"
+          connection_string = "{{ .Values.server.datastore.database.connectionString }}"
+        }
+      }
+
+      NodeAttestor "k8s_psat" {
+        plugin_data {
+          clusters = {
+            "agentiam-dev" = {
+              service_account_allow_list = ["spire:spire-agent"]
+            }
+          }
+        }
+      }
+
+      KeyManager "disk" {
+        plugin_data {
+          keys_path = "/run/spire/data/keys.json"
+        }
+      }
+    }
+
+    health_checks {
+      listener_enabled = true
+      bind_address = "0.0.0.0"
+      bind_port = "8080"
+      live_path = "/live"
+      ready_path = "/ready"
+    }

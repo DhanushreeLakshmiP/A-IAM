@@ -1,0 +1,50 @@
+# Dependencies
+node_modules/
+.npm
+
+# Build output
+dist/
+build/
+*.js.map
+*.d.ts
+!packages/shared/src/**/*.d.ts
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Test
+coverage/
+.nyc_output/
+
+# Prisma
+packages/server/src/prisma/generated/
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Docker
+infrastructure/docker/data/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+*.whl
+
+# Go
+packages/sdk-go/bin/

@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name = "agentiam-sdk"
+version = "2.0.0"
+description = "AgentIAM Python SDK — A2A Client, Guardian Agent, and IAM utilities for AI agent workloads"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = [
+  "aiohttp>=3.8,<4.0",
+]
+
+[project.optional-dependencies]
+httpx = [
+  "httpx>=0.25,<1.0",
+]
+dev = [
+  "pytest>=7.0",
+  "pytest-asyncio>=0.21",
+  "aioresponses>=0.7",
+  "httpx>=0.25,<1.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["agentiam_guardian*", "agentiam*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

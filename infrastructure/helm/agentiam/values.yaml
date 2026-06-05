@@ -1,0 +1,176 @@
+# AgentIAM Platform Helm Values
+
+replicaCount: 2
+
+image:
+  repository: agentiam/server
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 3000
+
+ingress:
+  enabled: false
+  className: nginx
+  annotations: {}
+  hosts:
+    - host: agentiam.local
+      paths:
+        - path: /api
+          pathType: Prefix
+
+resources:
+  limits:
+    cpu: 500m
+    memory: 512Mi
+  requests:
+    cpu: 250m
+    memory: 256Mi
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+# Application configuration
+config:
+  trustDomain: agentiam.local
+  credentialDefaultTtl: "900"
+  credentialMaxTtl: "3600"
+  logLevel: info
+
+# ─── External Secrets Operator ───────────────────────────────────────────────
+# SECURITY (OWASP A02 / A05): Enable ESO in production to prevent credentials
+# from being stored in Helm values, Kubernetes etcd, or CI pipeline logs.
+#
+# Production override example:
+#   helm upgrade agentiam . \
+#     --set externalSecrets.enabled=true \
+#     --set externalSecrets.secretStoreName=agentiam-vault \
+#     --set externalSecrets.secretPath=secret/agentiam/prod \
+#     --set externalSecrets.secretStoreKind=ClusterSecretStore
+#
+externalSecrets:
+  # Set to true in staging/production after installing the External Secrets Operator.
+  # Switches secrets.yaml from a plain Kubernetes Secret to an ESO ExternalSecret.
+  enabled: false
+  # Name of the pre-existing SecretStore or ClusterSecretStore in the cluster.
+  secretStoreName: agentiam-secret-store
+  # Kind: SecretStore (namespace-scoped) or ClusterSecretStore (cluster-wide).
+  secretStoreKind: SecretStore
+  # Path prefix in the backing secrets manager (AWS Secrets Manager, Vault, GCP SM…).
+  secretPath: agentiam
+  # How often ESO refreshes secrets from the backing store.
+  refreshInterval: "1h"
+
+# ─── PostgreSQL subchart ──────────────────────────────────────────────────────
+# SECURITY: password below is used only when externalSecrets.enabled=false (dev/CI).
+# In production set externalSecrets.enabled=true and remove the password field or
+# pass it via --set postgresql.auth.password="$(vault kv get ...)" from a secure
+# pipeline step that does not echo to stdout.
+postgresql:
+  enabled: true
+  auth:
+    database: agentiam
+    username: agentiam
+    # ⚠ CHANGE_ME — overridden by ExternalSecret in production.
+    # Generate a strong password: openssl rand -base64 32
+    password: CHANGE_ME
+  primary:
+    persistence:
+      size: 10Gi
+
+# Redis subchart
+redis:
+  enabled: true
+  auth:
+    enabled: false
+  master:
+    persistence:
+      size: 2Gi
+
+# Keycloak subchart
+keycloak:
+  enabled: true
+  auth:
+    adminUser: admin
+    adminPassword: admin
+  postgresql:
+    enabled: false
+  externalDatabase:
+    host: "{{ .Release.Name }}-postgresql"
+    port: 5432
+    user: agentiam
+    password: agentiam
+    database: agentiam
+
+# SPIRE configuration (separate chart)
+spire:
+  enabled: true
+  server:
+    trustDomain: agentiam.local
+  agent:
+    enabled: true
+
+# ─── Security Token Service (STS) — Sprint 34 Task 34.2 ─────────────────────
+# Phase 5 Uber-pattern: Centralized STS as the sole mint authority for per-hop JWTs.
+# Deployed as a separate Deployment for independent horizontal scaling.
+#
+# Production deployment target:
+#   - 3 replicas minimum (≥ 5000 RPS aggregate at P99 < 10ms)
+#   - Shared Redis for SVID cache + registry cache + replay prevention
+#   - Shared RSA signing key pair for cross-replica JWT verification
+#   - SPIRE connection pool: 5 connections per replica
+#
+# Override for production:
+#   helm upgrade agentiam . \
+#     --set sts.replicaCount=3 \
+#     --set sts.resources.limits.cpu=2000m \
+#     --set sts.signingKey.useExternalSecret=true
+#
+sts:
+  # Sprint 34.2: 3-replica minimum for 5000 RPS + HA
+  replicaCount: 3
+  image:
+    repository: agentiam/server
+    tag: "2.0.0"  # Phase 5 GA release
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    port: 3001
+  resources:
+    requests:
+      cpu:    "500m"
+      memory: "256Mi"
+    limits:
+      cpu:    "2000m"   # High CPU for RSA-SHA256 signing under load
+      memory: "512Mi"
+  autoscaling:
+    enabled: true
+    minReplicas: 3      # Sprint 34.2: never below 3
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+  config:
+    # SPIRE connection pool size (5 per replica × 3 replicas = 15 total)
+    spireConnectionPoolSize: 5
+    # SVID validation cache TTL (5 minutes per Sprint 34.2)
+    svidCacheTtlSeconds: 300
+    # Agent Registry cache TTL (5 minutes — separate from SVID cache)
+    registryCacheTtlSeconds: 300
+    # Performance metrics endpoint
+    metricsEnabled: true
+  # RSA signing key configuration
+  # For cross-replica JWT verification, all STS replicas MUST share the same key pair.
+  # Set signingKey.useExternalSecret=true in production to load from Vault/ESO.
+  signingKey:
+    useExternalSecret: false  # Set to true in production (use ESO or direct secret mount)
+    secretName: agentiam-sts-signing-keys
+    privateKeySecretKey: rsa-private-key
+    publicKeySecretKey: rsa-public-key
+  # PodDisruptionBudget: ensure at least 2 STS replicas during maintenance
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 2

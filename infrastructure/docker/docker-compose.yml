@@ -1,0 +1,151 @@
+version: '3.9'
+
+# AgentIAM Development Environment
+# Provides: PostgreSQL (agent registry DB), Redis (token cache), Keycloak (reference IdP)
+
+services:
+  # ─── PostgreSQL: Agent Registry Database ─────────────────────────────────────
+  # SECURITY: Set POSTGRES_PASSWORD via a .env file (never hardcode credentials).
+  # Copy .env.example to .env and set POSTGRES_PASSWORD before running.
+  postgres:
+    image: postgres:16-alpine
+    container_name: agentiam-postgres
+    environment:
+      POSTGRES_DB: agentiam
+      POSTGRES_USER: agentiam
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentiam"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - agentiam
+
+  # ─── Redis: Token Cache & JTI Replay Detection ──────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: agentiam-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - agentiam
+
+  # ─── Keycloak: Reference IdP / Authorization Server ─────────────────────────
+  # Per Sprint 1 Task 1.6: Deploy Keycloak with dev realm configuration
+  keycloak:
+    image: quay.io/keycloak/keycloak:24.0
+    container_name: agentiam-keycloak
+    command: start-dev --import-realm
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/agentiam
+      KC_DB_USERNAME: agentiam
+      KC_DB_PASSWORD: agentiam
+      KC_HEALTH_ENABLED: "true"
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./keycloak/realm-export.json:/opt/keycloak/data/import/agentiam-realm.json:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/localhost/8080 && echo -e 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\n\r\n' >&3 && cat <&3 | grep -q '200'"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+    networks:
+      - agentiam
+
+  # ─── OpenFGA: Fine-Grained Authorization Engine ─────────────────────────────
+  # Sprint 36 (Phase 6): Backs the ReBAC, AuthZEN, and purpose-bound-auth modules.
+  # REST API on host port 3001, gRPC on 3002 (avoids collision with Keycloak's 8080).
+  openfga:
+    image: openfga/openfga:latest
+    container_name: agentiam-openfga
+    command: run
+    environment:
+      OPENFGA_DATASTORE_ENGINE: postgres
+      OPENFGA_DATASTORE_URI: postgresql://agentiam:${POSTGRES_PASSWORD:-agentiam}@postgres:5432/agentiam
+      OPENFGA_HTTP_PORT: "3001"
+      OPENFGA_GRPC_PORT: "3002"
+      OPENFGA_LOG_FORMAT: json
+    ports:
+      - "3001:3001"
+      - "3002:3002"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3001/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - agentiam
+
+  # ─── OPA: Policy Engine Sidecar (Sprint 6 Task 6.7) ────────────────────────
+  opa:
+    image: openpolicyagent/opa:0.64.0
+    container_name: agentiam-opa
+    command: run --server --addr :8181 /policies
+    ports:
+      - "8181:8181"
+    volumes:
+      - ../opa/policies:/policies:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8181/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - agentiam
+
+  # ─── AgentIAM Server ────────────────────────────────────────────────────────
+  server:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/Dockerfile
+    container_name: agentiam-server
+    environment:
+      NODE_ENV: development
+      PORT: "3000"
+      DATABASE_URL: postgresql://agentiam:agentiam@postgres:5432/agentiam
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      KEYCLOAK_BASE_URL: http://keycloak:8080
+      KEYCLOAK_REALM: agentiam
+      TRUST_DOMAIN: agentiam.local
+      OPA_URL: http://opa:8181
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - agentiam
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  agentiam:
+    driver: bridge

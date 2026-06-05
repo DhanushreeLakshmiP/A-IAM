@@ -1,0 +1,860 @@
+openapi: 3.1.0
+info:
+  title: AgentIAM API
+  description: |
+    Enterprise-grade Identity and Access Management for AI Agents.
+    Aligned with IETF draft-klrc-aiagent-auth-00 (AIMS/WIMSE), OpenID Foundation
+    Agentic AI Whitepaper, and NIST AI Agent Standards Initiative.
+
+    ## AIMS Layer Coverage
+    - **Layer 1 (Identifier):** WIMSE-compliant agent registration with SPIFFE ID assignment
+    - **Layer 2 (Credentials):** Short-lived credential management (X.509-SVID, JWT-SVID, WIT)
+    - **Layer 7 (Audit):** Tamper-evident audit trail with IETF-mandated fields
+
+    ## SPIFFE ID Format
+    All agents are assigned identifiers in the format:
+    `spiffe://<trust-domain>/<org>/<team>/<agent-type>/<instance>`
+  version: 0.2.0
+  contact:
+    name: AgentIAM Team
+  license:
+    name: Proprietary
+
+servers:
+  - url: http://localhost:3000/api/v1
+    description: Development server
+  - url: https://api.agentiam.local/api/v1
+    description: Staging server
+
+tags:
+  - name: agents
+    description: Agent identity registration and lifecycle management (AIMS Layer 1)
+  - name: audit
+    description: Tamper-evident audit trail (AIMS Layer 7)
+  - name: health
+    description: Platform health checks
+
+paths:
+  /agents:
+    post:
+      tags: [agents]
+      operationId: createAgent
+      summary: Register a new agent
+      description: |
+        Creates a new agent with a WIMSE-compliant SPIFFE ID. Per IETF draft-klrc-aiagent-auth-00,
+        every agent MUST be assigned exactly one WIMSE identifier and linked to a human sponsor.
+        The SPIFFE ID is auto-generated in the hierarchical format.
+        Human sponsor is validated against the corporate IdP (Keycloak) before registration.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAgentRequest'
+            examples:
+              basic:
+                summary: Basic agent registration
+                value:
+                  name: code-review-agent
+                  description: Automated code review agent for PR analysis
+                  agentType: AUTONOMOUS
+                  autonomyLevel: SEMI_AUTONOMOUS
+                  deploymentEnvironment: DEVELOPMENT
+                  humanSponsorId: 550e8400-e29b-41d4-a716-446655440000
+                  organization: acme-corp
+                  team: platform-eng
+              withCapabilities:
+                summary: Agent with capabilities and risk tier
+                value:
+                  name: data-pipeline-agent
+                  description: ETL pipeline orchestration agent
+                  agentType: DELEGATED
+                  autonomyLevel: HUMAN_APPROVED
+                  deploymentEnvironment: PRODUCTION
+                  humanSponsorId: 550e8400-e29b-41d4-a716-446655440000
+                  organization: acme-corp
+                  team: data-eng
+                  capabilities: ["data:read", "data:transform", "data:write"]
+                  allowedTools: ["spiffe://agentiam.local/tools/bigquery"]
+                  maxDelegationDepth: 2
+                  riskTier: HIGH
+                  expiresAt: "2026-12-31T23:59:59Z"
+      responses:
+        '201':
+          description: Agent registered successfully with SPIFFE ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentResponse'
+        '400':
+          description: Invalid input or sponsor not found in local database
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Sponsor not found or disabled in corporate IdP (Keycloak)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: SPIFFE ID collision
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+    get:
+      tags: [agents]
+      operationId: listAgents
+      summary: List agents
+      description: Retrieve a paginated list of agents with optional filters.
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/LimitParam'
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/AgentStatus'
+        - name: agentType
+          in: query
+          schema:
+            $ref: '#/components/schemas/AgentType'
+        - name: humanSponsorId
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: team
+          in: query
+          schema:
+            type: string
+        - name: organization
+          in: query
+          schema:
+            type: string
+        - name: trustDomain
+          in: query
+          schema:
+            type: string
+        - name: deploymentEnvironment
+          in: query
+          schema:
+            $ref: '#/components/schemas/DeploymentEnvironment'
+        - name: search
+          in: query
+          description: Free-text search across name, description, and SPIFFE ID
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Paginated list of agents
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedAgentResponse'
+
+  /agents/stats:
+    get:
+      tags: [agents]
+      operationId: getAgentStats
+      summary: Get agent registry statistics
+      description: Returns aggregate counts of agents grouped by status, type, and deployment environment.
+      responses:
+        '200':
+          description: Agent statistics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentStatsResponse'
+
+  /agents/by-spiffe-id:
+    get:
+      tags: [agents]
+      operationId: findAgentBySpiffeId
+      summary: Find agent by SPIFFE ID
+      description: Retrieve a single agent by its WIMSE/SPIFFE identifier.
+      parameters:
+        - name: spiffeId
+          in: query
+          required: true
+          description: "Full SPIFFE ID (e.g., spiffe://agentiam.local/org/team/type/inst)"
+          schema:
+            type: string
+            pattern: "^spiffe://[a-z0-9.-]+/[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)*$"
+      responses:
+        '200':
+          description: Agent details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentResponse'
+        '400':
+          description: Invalid SPIFFE ID format
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Agent not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /agents/{id}:
+    get:
+      tags: [agents]
+      operationId: getAgent
+      summary: Get agent by ID
+      description: Retrieve a single agent with full identity details, active credentials, capability manifest, and human sponsor.
+      parameters:
+        - $ref: '#/components/parameters/AgentIdParam'
+      responses:
+        '200':
+          description: Agent details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentResponse'
+        '404':
+          description: Agent not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+    patch:
+      tags: [agents]
+      operationId: updateAgent
+      summary: Update agent metadata
+      description: |
+        Update agent metadata fields. Increments version number and emits audit event.
+        Sponsor reassignment validates new sponsor against Keycloak.
+      parameters:
+        - $ref: '#/components/parameters/AgentIdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateAgentRequest'
+      responses:
+        '200':
+          description: Agent updated with incremented version
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentResponse'
+        '400':
+          description: Invalid input or new sponsor not found/inactive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: New sponsor not found or disabled in corporate IdP
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Agent not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+    delete:
+      tags: [agents]
+      operationId: deleteAgent
+      summary: Deprovision agent
+      description: |
+        Soft-deletes an agent by default (DEPROVISIONED status, credentials revoked).
+        Use ?hard=true for permanent deletion (agent must already be deprovisioned).
+      parameters:
+        - $ref: '#/components/parameters/AgentIdParam'
+        - name: hard
+          in: query
+          description: Permanent deletion (requires prior soft-delete)
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: Agent deprovisioned or permanently deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteResponse'
+        '400':
+          description: Agent must be deprovisioned before hard delete
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Agent not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /agents/{id}/suspend:
+    post:
+      tags: [agents]
+      operationId: suspendAgent
+      summary: Suspend an active agent
+      description: Suspends an active agent and revokes all active credentials.
+      parameters:
+        - $ref: '#/components/parameters/AgentIdParam'
+      responses:
+        '200':
+          description: Agent suspended
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentResponse'
+        '400':
+          description: Agent is not in ACTIVE status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /agents/{id}/reactivate:
+    post:
+      tags: [agents]
+      operationId: reactivateAgent
+      summary: Reactivate a suspended agent
+      parameters:
+        - $ref: '#/components/parameters/AgentIdParam'
+      responses:
+        '200':
+          description: Agent reactivated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentResponse'
+        '400':
+          description: Agent is not in SUSPENDED status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /audit/agents/{agentId}:
+    get:
+      tags: [audit]
+      operationId: getAgentAuditTrail
+      summary: Get audit trail for an agent
+      description: Returns tamper-evident audit events with all IETF-mandated fields.
+      parameters:
+        - name: agentId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        '200':
+          description: Paginated audit events
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedAuditResponse'
+
+  /audit/correlation/{correlationId}:
+    get:
+      tags: [audit]
+      operationId: getByCorrelationId
+      summary: Get audit events by correlation ID
+      description: Reconstructs complete execution chain across service boundaries.
+      parameters:
+        - name: correlationId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Correlated audit events
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/AuditEvent'
+
+  /audit/agents/{agentId}/verify:
+    get:
+      tags: [audit]
+      operationId: verifyAuditChainIntegrity
+      summary: Verify audit chain integrity
+      description: Verifies the hash chain integrity of an agent's audit trail for tamper detection.
+      parameters:
+        - name: agentId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Chain integrity result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  valid:
+                    type: boolean
+                  brokenAt:
+                    type: string
+                    format: uuid
+
+  /health:
+    get:
+      tags: [health]
+      operationId: healthCheck
+      summary: Platform health check
+      responses:
+        '200':
+          description: Health status
+
+  /health/ready:
+    get:
+      tags: [health]
+      operationId: readinessProbe
+      summary: Readiness probe
+      responses:
+        '200':
+          description: Ready status
+
+  /health/live:
+    get:
+      tags: [health]
+      operationId: livenessProbe
+      summary: Liveness probe
+      responses:
+        '200':
+          description: Alive status
+
+components:
+  parameters:
+    AgentIdParam:
+      name: id
+      in: path
+      required: true
+      description: Agent UUID
+      schema:
+        type: string
+        format: uuid
+
+    PageParam:
+      name: page
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+
+    LimitParam:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+
+  schemas:
+    AgentStatus:
+      type: string
+      enum: [PENDING_ATTESTATION, ACTIVE, SUSPENDED, DEPROVISIONED, QUARANTINED]
+
+    AgentType:
+      type: string
+      enum: [AUTONOMOUS, DELEGATED, SUPERVISED, GUARDIAN]
+
+    AutonomyLevel:
+      type: string
+      enum: [OBSERVATION_ONLY, HUMAN_APPROVED, SEMI_AUTONOMOUS, FULLY_AUTONOMOUS]
+
+    DeploymentEnvironment:
+      type: string
+      enum: [DEVELOPMENT, STAGING, PRODUCTION]
+
+    RiskTier:
+      type: string
+      enum: [LOW, MEDIUM, HIGH, CRITICAL]
+
+    CreateAgentRequest:
+      type: object
+      required:
+        - name
+        - description
+        - agentType
+        - autonomyLevel
+        - deploymentEnvironment
+        - humanSponsorId
+        - organization
+        - team
+      properties:
+        name:
+          type: string
+          minLength: 3
+          maxLength: 128
+          description: Human-readable agent name
+          example: code-review-agent
+        description:
+          type: string
+          maxLength: 1024
+          description: Agent purpose description
+          example: Automated code review agent for PR analysis
+        agentType:
+          $ref: '#/components/schemas/AgentType'
+        autonomyLevel:
+          $ref: '#/components/schemas/AutonomyLevel'
+        deploymentEnvironment:
+          $ref: '#/components/schemas/DeploymentEnvironment'
+        humanSponsorId:
+          type: string
+          format: uuid
+          description: UUID of the human sponsor accountable for this agent
+        trustDomain:
+          type: string
+          description: Trust domain for SPIFFE ID (defaults to agentiam.local)
+          default: agentiam.local
+        organization:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Organization path segment for SPIFFE ID
+          example: acme-corp
+        team:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Team path segment for SPIFFE ID
+          example: platform-eng
+        expiresAt:
+          type: string
+          format: date-time
+          description: Agent expiration date (ISO 8601)
+        capabilities:
+          type: array
+          items:
+            type: string
+          description: List of capability URIs
+        allowedTools:
+          type: array
+          items:
+            type: string
+          description: List of allowed tool SPIFFE IDs
+        allowedResources:
+          type: array
+          items:
+            type: string
+          description: List of allowed resource URIs
+        maxDelegationDepth:
+          type: integer
+          minimum: 1
+          maximum: 5
+          default: 3
+          description: Maximum delegation chain depth
+        riskTier:
+          $ref: '#/components/schemas/RiskTier'
+
+    UpdateAgentRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 3
+          maxLength: 128
+        description:
+          type: string
+          maxLength: 1024
+        agentType:
+          $ref: '#/components/schemas/AgentType'
+        autonomyLevel:
+          $ref: '#/components/schemas/AutonomyLevel'
+        deploymentEnvironment:
+          $ref: '#/components/schemas/DeploymentEnvironment'
+        humanSponsorId:
+          type: string
+          format: uuid
+          description: Reassign human sponsor (validated against Keycloak)
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+        capabilities:
+          type: array
+          items:
+            type: string
+        allowedTools:
+          type: array
+          items:
+            type: string
+        allowedResources:
+          type: array
+          items:
+            type: string
+        maxDelegationDepth:
+          type: integer
+          minimum: 1
+          maximum: 5
+        riskTier:
+          $ref: '#/components/schemas/RiskTier'
+
+    HumanSponsor:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        externalId:
+          type: string
+          description: External identifier from corporate IdP
+        email:
+          type: string
+          format: email
+        displayName:
+          type: string
+        department:
+          type: string
+        idpSource:
+          type: string
+          description: "Source IdP (e.g., keycloak, entra, okta)"
+        isActive:
+          type: boolean
+
+    CapabilityManifest:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        capabilities:
+          type: array
+          items:
+            type: string
+        allowedTools:
+          type: array
+          items:
+            type: string
+        allowedResources:
+          type: array
+          items:
+            type: string
+        maxDelegationDepth:
+          type: integer
+        riskTier:
+          $ref: '#/components/schemas/RiskTier'
+
+    AgentCredential:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        credentialType:
+          type: string
+          enum: [X509_SVID, JWT_SVID, WIT, OAUTH_CLIENT_CREDENTIAL]
+        status:
+          type: string
+          enum: [ACTIVE, EXPIRED, REVOKED, ROTATION_PENDING]
+        fingerprint:
+          type: string
+          description: SHA-256 fingerprint
+        issuedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+
+    AgentResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        spiffeId:
+          type: string
+          description: "WIMSE/SPIFFE identifier (e.g., spiffe://agentiam.local/org/team/type/inst)"
+        name:
+          type: string
+        description:
+          type: string
+        agentType:
+          $ref: '#/components/schemas/AgentType'
+        status:
+          $ref: '#/components/schemas/AgentStatus'
+        autonomyLevel:
+          $ref: '#/components/schemas/AutonomyLevel'
+        deploymentEnvironment:
+          $ref: '#/components/schemas/DeploymentEnvironment'
+        trustDomain:
+          type: string
+        organization:
+          type: string
+        team:
+          type: string
+        instanceId:
+          type: string
+        version:
+          type: integer
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        humanSponsor:
+          $ref: '#/components/schemas/HumanSponsor'
+        capabilityManifest:
+          $ref: '#/components/schemas/CapabilityManifest'
+        credentials:
+          type: array
+          items:
+            $ref: '#/components/schemas/AgentCredential'
+
+    PaginatedAgentResponse:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/AgentResponse'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+
+    PaginationMeta:
+      type: object
+      properties:
+        total:
+          type: integer
+        page:
+          type: integer
+        limit:
+          type: integer
+        totalPages:
+          type: integer
+
+    DeleteResponse:
+      type: object
+      properties:
+        message:
+          type: string
+        deletedAt:
+          type: string
+          format: date-time
+          nullable: true
+
+    AgentStatsResponse:
+      type: object
+      properties:
+        total:
+          type: integer
+        byStatus:
+          type: object
+          additionalProperties:
+            type: integer
+        byType:
+          type: object
+          additionalProperties:
+            type: integer
+        byEnvironment:
+          type: object
+          additionalProperties:
+            type: integer
+
+    AuditEvent:
+      type: object
+      description: Tamper-evident audit event with IETF-mandated fields
+      properties:
+        id:
+          type: string
+          format: uuid
+        agentId:
+          type: string
+          format: uuid
+          description: Authenticated agent identifier (IETF-mandated)
+        delegatedSubject:
+          type: string
+          nullable: true
+          description: Delegated subject when present (IETF-mandated)
+        resource:
+          type: string
+          description: Resource/tool being accessed (IETF-mandated)
+        action:
+          type: string
+          description: Action requested (IETF-mandated)
+        authorizationDecision:
+          type: string
+          enum: [ALLOW, DENY, ESCALATE]
+          nullable: true
+          description: Authorization decision (IETF-mandated)
+        timestamp:
+          type: string
+          format: date-time
+          description: Event timestamp (IETF-mandated)
+        correlationId:
+          type: string
+          description: Transaction/request correlation ID (IETF-mandated)
+        attestationState:
+          type: string
+          nullable: true
+          description: Attestation state influencing decision (IETF-mandated)
+        riskState:
+          type: string
+          nullable: true
+        remediationEvent:
+          type: string
+          nullable: true
+          description: Remediation/revocation events with cause (IETF-mandated)
+        metadata:
+          type: object
+        previousHash:
+          type: string
+          description: Hash of previous event for tamper evidence
+        hash:
+          type: string
+          description: SHA-256 hash of this event for integrity verification
+
+    PaginatedAuditResponse:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditEvent'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+
+    ErrorResponse:
+      type: object
+      properties:
+        statusCode:
+          type: integer
+        message:
+          type: string
+        error:
+          type: string
+
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: OAuth 2.0 access token or WIMSE Proof Token

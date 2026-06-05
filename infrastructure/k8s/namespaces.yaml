@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agentiam
+  labels:
+    app.kubernetes.io/name: agentiam
+    app.kubernetes.io/part-of: agentiam-platform
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: spire
+  labels:
+    app.kubernetes.io/name: spire
+    app.kubernetes.io/part-of: agentiam-platform

@@ -1,0 +1,27 @@
+# SPIRE Agent DaemonSet configuration
+# Runs on every node to provide workload identity to agent pods
+
+image:
+  repository: ghcr.io/spiffe/spire-agent
+  tag: "1.9.0"
+  pullPolicy: IfNotPresent
+
+trustDomain: agentiam.local
+
+agent:
+  logLevel: INFO
+  serverAddress: spire-server
+  serverPort: 8081
+  socketPath: /run/spire/sockets/agent.sock
+
+  workloadAttestors:
+    - k8s:
+        skipKubeletVerification: true
+
+resources:
+  limits:
+    cpu: 100m
+    memory: 128Mi
+  requests:
+    cpu: 50m
+    memory: 64Mi

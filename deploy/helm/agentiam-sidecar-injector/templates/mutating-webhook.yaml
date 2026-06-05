@@ -1,0 +1,58 @@
+{{- /*
+  MutatingWebhookConfiguration for SPIRE Agent sidecar injection.
+
+  Sprint 4 Task 4.5:
+  - Annotated pods receive SPIRE sidecar
+  - Non-annotated pods unaffected
+  - Sidecar healthy (readiness/liveness probes)
+*/ -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: {{ include "agentiam-sidecar-injector.fullname" . }}
+  labels:
+    {{- include "agentiam-sidecar-injector.labels" . | nindent 4 }}
+  {{- if .Values.webhook.tls.autoGenerate }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "agentiam-sidecar-injector.fullname" . }}-serving-cert
+  {{- end }}
+webhooks:
+  - name: sidecar-injector.agentiam.io
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: {{ .Values.webhook.failurePolicy }}
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+    clientConfig:
+      service:
+        name: {{ include "agentiam-sidecar-injector.fullname" . }}
+        namespace: {{ .Release.Namespace }}
+        path: /mutate
+        port: {{ .Values.service.port }}
+    rules:
+      - operations: ["CREATE"]
+        apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["pods"]
+        scope: "Namespaced"
+    {{- if .Values.injection.namespaces }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            {{- range .Values.injection.namespaces }}
+            - {{ . }}
+            {{- end }}
+    {{- else }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            {{- range .Values.injection.excludeNamespaces }}
+            - {{ . }}
+            {{- end }}
+    {{- end }}
+    objectSelector:
+      matchLabels:
+        {{ .Values.injection.label | default "agentiam.io/inject-sidecar" }}: "true"

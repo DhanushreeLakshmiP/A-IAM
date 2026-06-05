@@ -1,0 +1,141 @@
+{
+  "realm": "agentiam",
+  "enabled": true,
+  "displayName": "AgentIAM",
+  "sslRequired": "none",
+  "registrationAllowed": false,
+  "loginWithEmailAllowed": true,
+  "duplicateEmailsAllowed": false,
+  "resetPasswordAllowed": true,
+  "editUsernameAllowed": false,
+  "bruteForceProtected": true,
+  "roles": {
+    "realm": [
+      {
+        "name": "agent-admin",
+        "description": "Full administrative access to agent registry"
+      },
+      {
+        "name": "agent-operator",
+        "description": "Operational access to manage agent lifecycle"
+      },
+      {
+        "name": "agent-viewer",
+        "description": "Read-only access to agent registry"
+      },
+      {
+        "name": "human-sponsor",
+        "description": "Can sponsor and be accountable for AI agents"
+      }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "agentiam-server",
+      "name": "AgentIAM Platform Server",
+      "enabled": true,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "agentiam-dev-secret",
+      "redirectUris": ["http://localhost:3000/*"],
+      "webOrigins": ["http://localhost:3000"],
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "serviceAccountsEnabled": true,
+      "protocol": "openid-connect",
+      "defaultClientScopes": [
+        "openid",
+        "profile",
+        "email",
+        "agent-identity"
+      ]
+    },
+    {
+      "clientId": "agentiam-admin-console",
+      "name": "AgentIAM Admin Console",
+      "enabled": true,
+      "publicClient": true,
+      "redirectUris": ["http://localhost:5173/*"],
+      "webOrigins": ["http://localhost:5173"],
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "protocol": "openid-connect"
+    }
+  ],
+  "clientScopes": [
+    {
+      "name": "agent-identity",
+      "description": "Agent identity claims per IETF AIMS",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true"
+      },
+      "protocolMappers": [
+        {
+          "name": "spiffe-id",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "config": {
+            "user.attribute": "spiffe_id",
+            "claim.name": "spiffe_id",
+            "jsonType.label": "String",
+            "id.token.claim": "true",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "admin",
+      "enabled": true,
+      "email": "admin@agentiam.local",
+      "firstName": "Platform",
+      "lastName": "Admin",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "admin",
+          "temporary": false
+        }
+      ],
+      "realmRoles": ["agent-admin", "human-sponsor"]
+    },
+    {
+      "username": "sponsor-alice",
+      "enabled": true,
+      "email": "alice@acme-corp.example",
+      "firstName": "Alice",
+      "lastName": "Chen",
+      "attributes": {
+        "department": ["Platform Engineering"]
+      },
+      "credentials": [
+        {
+          "type": "password",
+          "value": "sponsor",
+          "temporary": false
+        }
+      ],
+      "realmRoles": ["human-sponsor", "agent-operator"]
+    },
+    {
+      "username": "sponsor-bob",
+      "enabled": true,
+      "email": "bob@acme-corp.example",
+      "firstName": "Bob",
+      "lastName": "Singh",
+      "attributes": {
+        "department": ["AI/ML Engineering"]
+      },
+      "credentials": [
+        {
+          "type": "password",
+          "value": "sponsor",
+          "temporary": false
+        }
+      ],
+      "realmRoles": ["human-sponsor"]
+    }
+  ]
+}
